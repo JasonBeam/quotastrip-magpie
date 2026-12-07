@@ -48,7 +48,7 @@
 
 ### 安装步骤
 
-1. 从 [Releases](https://github.com/JasonBeam/quotastrip-magpie/releases) 下载 `Quoton.zip` 与 `SHA256SUMS.txt`。
+1. 从 [Releases](https://github.com/JasonBeam/quoton/releases) 下载 `Quoton.zip` 与 `SHA256SUMS.txt`。
 2. 校验下载包：
 
    ```bash
@@ -69,7 +69,7 @@
 
 ```text
 我想使用 Quoton（Mac 触控栏 AI 用量仪表盘）：
-https://github.com/JasonBeam/quotastrip-magpie
+https://github.com/JasonBeam/quoton
 请先阅读当前 README 和 docs/releases。
 我的机器是【填写 MacBook Pro 型号和 macOS 版本】，是否带物理触控栏【是/否】。
 我想接【Codex / Magpie / Kimi / 千问 Token Plan / DeepSeek 余额】。
@@ -110,8 +110,8 @@ AI 是可选助手，不能代替物理触控栏、签名或第三方接口验�
 ## 从源码构建
 
 ```bash
-git clone https://github.com/JasonBeam/quotastrip-magpie.git
-cd quotastrip-magpie
+git clone https://github.com/JasonBeam/quoton.git
+cd quoton
 ./build.sh
 ```
 

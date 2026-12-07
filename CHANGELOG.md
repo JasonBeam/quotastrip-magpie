@@ -73,6 +73,6 @@
 - Add regression coverage for service selection, local-only reads, account
   switching, and quota-window mapping.
 
-[1.2.0]: https://github.com/JasonBeam/quotastrip-magpie/compare/v1.1.1...v1.2.0
+[1.2.0]: https://github.com/JasonBeam/quoton/compare/v1.1.1...v1.2.0
 
-[1.4.5]: https://github.com/JasonBeam/quotastrip-magpie/compare/v1.2.0...v1.4.5
+[1.4.5]: https://github.com/JasonBeam/quoton/compare/v1.2.0...v1.4.5
