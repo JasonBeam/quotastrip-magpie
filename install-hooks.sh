@@ -1,7 +1,7 @@
 #!/bin/bash
 # Optional: enable the "waiting for you" reminder badge.
 #
-# Claude already works with zero config (QuotaStrip reads session logs). This script adds:
+# Claude already works with zero config (Quoton reads session logs). This script adds:
 #   - Claude hooks  -> ~/.claude/settings.json   (precise, instant badge)
 #   - Codex notify  -> ~/.codex/config.toml       (Codex has no log heuristic, needs this)
 #
@@ -9,10 +9,10 @@
 set -e
 
 CACHE="$HOME/.cache/quotastrip"
-NOTIFY="/Applications/QuotaStrip.app/Contents/Resources/codex_notify.sh"
+NOTIFY="/Applications/Quoton.app/Contents/Resources/codex_notify.sh"
 [ -f "$NOTIFY" ] || NOTIFY="$(cd "$(dirname "$0")" && pwd)/Resources/codex_notify.sh"
 
-echo "QuotaStrip: installing waiting-reminder hooks"
+echo "Quoton: installing waiting-reminder hooks"
 echo "  codex notify script: $NOTIFY"
 
 # ---- Claude: ~/.claude/settings.json -------------------------------------------------
@@ -52,5 +52,5 @@ else
     echo "  skipped Codex (no ~/.codex/config.toml; run Codex once first, then re-run this)."
 fi
 
-echo "Done. New Claude sessions and Codex will now flag QuotaStrip when waiting for you."
+echo "Done. New Claude sessions and Codex will now flag Quoton when waiting for you."
 echo "Backups saved as *.quotastrip-bak"

@@ -10,7 +10,7 @@
 ## 设置
 
 1. 构建并运行：`./build.sh --run`。
-2. 点菜单栏的 QuotaStrip 仪表图标 → **设置 DeepSeek API Key…**。
+2. 点菜单栏的 Quoton 仪表图标 → **设置 DeepSeek API Key…**。
 3. 在本机密码输入框粘贴 DeepSeek 平台 API Key，保存。
 4. Touch Bar 会显示 `DeepSeek` 和实际币种余额。点击 DeepSeek 面板可打开平台用量页。
 5. 菜单里的 **DeepSeek 余额详情** 可查看充值余额、赠送余额、可用状态和刷新错误。
@@ -28,7 +28,7 @@ API Key 仅保存到 macOS 钥匙串（服务 `app.quotastrip.deepseek`，账户
 
 ## 构建与安装
 
-`./build.sh` 输出 `/tmp/QuotaStrip.app`（Intel + Apple Silicon 通用构建，ad-hoc 签名）。
+`./build.sh` 输出 `/tmp/Quoton.app`（Intel + Apple Silicon 通用构建）。
 如果应用程序文件夹已有旧版，先退出旧版、备份，再用新构建替换。仅运行临时构建不会自动更新应用程序文件夹中的旧版。重建签名后，macOS 可能重新请求钥匙串访问许可。
 
 完整安装、数据来源和已知限制以主 README 为准。

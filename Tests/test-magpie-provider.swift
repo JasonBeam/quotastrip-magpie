@@ -61,6 +61,9 @@ struct MagpieTests {
         let deepseek = quotas[2]
         expect(deepseek.balance == "¥14.71", "deepseek balance string")
         expect(!deepseek.isUsable, "balance-only not usable as windows")
+        let kimiWithLastGood = try! MagpieDecode.decodeQuotas(Data(#"{"data":[{"provider":"kimi","error":"temporary timeout","windows":[{"name":"5 hours","used":12,"remaining":88},{"name":"7 days","used":70,"remaining":30}]}]}"#.utf8))[0]
+        expect(kimiWithLastGood.hasQuotaWindows && !kimiWithLastGood.isUsable,
+               "stale Kimi windows survive a temporary provider error")
 
         // 宽松缺省：字段缺失给默认，不抛。
         let minimal = try! MagpieDecode.decodeQuotas(Data(#"{"data":[{"provider":"x"}]}"#.utf8))
@@ -227,7 +230,7 @@ struct MagpieTests {
       {"t":"2026-11-26T15:36:01.557654+08:00","agent":"codex","session":"s-live","model":"qwen4-max","served":"qwen4-max",
        "in":72658,"out":2309,"cache_read":0,"ms":34199,"ttft_ms":33000,"status":200},
       {"t":"2026-11-26T15:33:01.499+08:00","agent":"dsh","session":"s-log","model":"deepseek-flash","served":"deepseek-flash",
-       "in":37698,"out":786,"cache_read":42240,"ms":0,"status":0,"source":"log"},
+       "in":37698,"out":786,"cache_read":42240,"cache_write":300,"ms":0,"status":0,"source":"log"},
       {"t":"2026-11-26T15:30:00.000+08:00","agent":"magpie","session":"probe","model":"","in":0,"out":0,"cache_read":0,"ms":10,"status":200,"source":"probe"},
       {"t":"2026-11-26T15:29:00.000+08:00","agent":"codex","session":"s-old","model":"qwen4-max",
        "in":100,"out":50,"cache_read":100,"ms":1000,"status":499}],
@@ -237,12 +240,26 @@ struct MagpieTests {
     static func activityTests() {
         let rows = try! MagpieDecode.decodeRequests(Data(requestsSample.utf8))
         expect(rows.count == 4, "four request rows decoded")
+        expect(rows[1].totalTokens == 37698 + 786 + 42240 + 300, "request total includes cache writes")
+        let freshMagpie = MagpieProvider.Activity(todayTotal: 123)
+        expect(!MagpieProvider.touchBarStale(
+            quotaStale: false, activity: freshMagpie, fallbackStale: true
+        ), "stale DSH fallback does not taint fresh Magpie data")
+        var staleActivity = freshMagpie
+        staleActivity.stale = true
+        expect(MagpieProvider.touchBarStale(
+            quotaStale: false, activity: staleActivity, fallbackStale: false
+        ), "stale Magpie activity remains visible")
+        let noToday = MagpieProvider.Activity()
+        expect(MagpieProvider.touchBarStale(
+            quotaStale: false, activity: noToday, fallbackStale: true
+        ), "stale fallback marks the cell when it supplies today's total")
         // 今日合计取 requests 响应的合并 series（网关+DSH日志，Magpie 已去重）。
         let merged = """
-        {"rows":[],"series":[{"label":"Nov 26","input":14208124,"output":1177434,"cache_read":262782464}]}
+        {"rows":[],"series":[{"label":"Nov 26","input":14208124,"output":1177434,"cache_read":262782464,"cache_write":300}]}
         """
         let day = MagpieDecode.parseDate("2026-11-26T21:00:00+08:00")!
-        expect(MagpieDecode.decodeUsageTodayTotal(Data(merged.utf8), now: day) == 14208124 + 1177434 + 262782464,
+        expect(MagpieDecode.decodeUsageTodayTotal(Data(merged.utf8), now: day) == 14208124 + 1177434 + 262782464 + 300,
                "today total = merged series in+out+cache")
         expect(MagpieDecode.decodeUsageTodayTotal(Data(#"{"rows":[],"series":[]}"#.utf8), now: day) == nil,
                "no matching day → nil (fallback to DSH)")
@@ -251,9 +268,9 @@ struct MagpieTests {
         {"rows":[],"series":[
           {"label":"Nov 22","time":"2026-11-22T00:00:00+08:00","input":500,"output":0,"cache_read":0},
           {"label":"Nov 23","time":"2026-11-23T00:00:00+08:00","input":100,"output":10,"cache_read":900},
-          {"label":"Nov 26","time":"2026-11-26T00:00:00+08:00","input":200,"output":20,"cache_read":1800}]}
+          {"label":"Nov 26","time":"2026-11-26T00:00:00+08:00","input":200,"output":20,"cache_read":1800,"cache_write":300}]}
         """
-        expect(MagpieDecode.decodeUsageWeekTotal(Data(week.utf8), now: day) == 1010 + 2020,
+        expect(MagpieDecode.decodeUsageWeekTotal(Data(week.utf8), now: day) == 1010 + 2320,
                "week total = Mon..today, last Sunday excluded")
         expect(MagpieDecode.decodeUsageWeekTotal(Data(#"{"rows":[],"series":[]}"#.utf8), now: day) == nil,
                "empty week → nil")
@@ -263,12 +280,12 @@ struct MagpieTests {
         {"rows":[],"series":[
           {"label":"Nov 19","time":"2026-11-19T00:00:00+08:00","input":9,"output":0,"cache_read":0},
           {"label":"Nov 20","time":"2026-11-20T00:00:00+08:00","input":100,"output":10,"cache_read":900},
-          {"label":"Nov 26","time":"2026-11-26T00:00:00+08:00","input":200,"output":20,"cache_read":1800}]}
+          {"label":"Nov 26","time":"2026-11-26T00:00:00+08:00","input":200,"output":20,"cache_read":1800,"cache_write":300}]}
         """
         let trend = MagpieDecode.decodeUsageRecentDays(Data(recent.utf8), now: day)!
         expect(trend.labels.count == 7 && trend.labels.first == "2026-11-20" && trend.labels.last == "2026-11-26",
                "recent 7 days: old→new local dates")
-        expect(trend.tokens == [1010, 0, 0, 0, 0, 0, 2020], "missing days are zero slots, Nov 19 excluded")
+        expect(trend.tokens == [1010, 0, 0, 0, 0, 0, 2320], "missing days are zero slots, Nov 19 excluded")
         expect(MagpieDecode.decodeUsageRecentDays(Data(#"{"rows":[],"series":[]}"#.utf8), now: day) == nil,
                "no overlap → nil (DSH fallback)")
 
@@ -276,12 +293,12 @@ struct MagpieTests {
         let heatSample = """
         {"bucket":"day","rows":[],"series":[
           {"label":"Oct 29","time":"2026-10-29T00:00:00+08:00","calls":7,"input":50,"output":5,"cache_read":45,"cost":0.5},
-          {"label":"Nov 26","time":"2026-11-26T00:00:00+08:00","calls":223,"input":200,"output":20,"cache_read":1800,"cost":9.27}]}
+          {"label":"Nov 26","time":"2026-11-26T00:00:00+08:00","calls":223,"input":200,"output":20,"cache_read":1800,"cache_write":300,"cost":9.27}]}
         """
         let heat = MagpieDecode.decodeUsageHeatDays(Data(heatSample.utf8))!
         expect(heat.count == 2 && heat[0].label == "2026-10-29" && heat[1].label == "2026-11-26",
                "heat days: local date labels")
-        expect(heat[1].tokens == 2020 && heat[1].calls == 223 && heat[1].cost == 9.27,
+        expect(heat[1].tokens == 2320 && heat[1].calls == 223 && heat[1].cost == 9.27,
                "heat day carries tokens/calls/cost for tooltip")
         expect(MagpieDecode.decodeUsageHeatDays(Data(#"{"bucket":"day","rows":[],"series":[]}"#.utf8)) == nil,
                "empty heatmap → nil (card hidden)")
@@ -385,6 +402,16 @@ struct MagpieTests {
                "generic decoder also reads qwen provider summary")
         expect(MagpieDecode.decodeProviderUsageToday(Data(mixedProviders.utf8), provider: "missing") == nil,
                "missing provider → nil")
+        let deepSeekSample = """
+        {"period":"today","by":{"provider":[
+          {"id":"deepseek","calls":2,"input":100,"output":20,"cache_read":80},
+          {"id":"qwen","calls":4,"input":900,"output":0,"cache_read":0}],
+          "modelAt":[{"id":"deepseek/deepseek-chat","calls":2,"input":100,"output":20,"cache_read":80},
+          {"id":"qwen/deepseek-chat","calls":4,"input":900,"output":0,"cache_read":0}]}}
+        """
+        let deepSeekUsage = MagpieDecode.decodeProviderUsageToday(Data(deepSeekSample.utf8), provider: "deepseek")!
+        expect(deepSeekUsage.tokens == 200 && deepSeekUsage.models.count == 1 && deepSeekUsage.models[0].tokens == 200,
+               "DeepSeek usage excludes identical models served through Qwen")
         expect(MagpieDecode.decodeProviderUsageToday(Data(merged.utf8), provider: "kimi") == nil,
                "30d response rejected as provider today")
         let zeroKimi = """
@@ -399,7 +426,7 @@ struct MagpieTests {
         let log = rows[1]
         expect(!log.hasTiming && log.tokensPerSecond == nil, "log row (ms=0) has no tok/s")
         expect(abs((log.cacheHitPercent ?? 0) - 42240.0 / (37698 + 42240) * 100) < 0.001, "cache hit = read/(in+read)")
-        expect(log.totalTokens == 37698 + 786 + 42240, "session tokens = in+out+cache")
+        expect(log.totalTokens == 37698 + 786 + 42240 + 300, "session tokens = in+out+cache read+write")
         // 无 ttft 的行不给速率（不能拿整请求时长冒充解码时长）。
         let noTtft = try! MagpieDecode.decodeRequests(Data(#"{"rows":[{"t":"2026-11-26T15:00:00+08:00","agent":"codex","session":"x","out":10,"ms":1000,"status":200}]}"#.utf8))
         expect(noTtft[0].tokensPerSecond == nil, "row without ttft has no tok/s")

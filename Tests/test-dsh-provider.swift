@@ -60,8 +60,8 @@ struct DSHProviderTests {
         expect(DSHSessionTitles.key("session-8428a5de-53b1-4ef7-9d34-92641a4174ab") == "8428a5de-53b1-4ef7-9d34-92641a4174ab", "title key strips the prefix")
         expect(DSHSessionTitles.key("../etc/passwd") == nil, "title key rejects traversal")
         expect(DSHSessionTitles.key("not-a-uuid") == nil, "title key rejects non-uuid")
-        let titleJSON = #"{"record":{"rows":{"title":{"ver":1,"val":"  在QuotaStrip \n实现样式  "}}}}"#
-        expect(DSHSessionTitles.decodeTitle(Data(titleJSON.utf8)) == "在QuotaStrip 实现样式", "title value is collapsed")
+        let titleJSON = #"{"record":{"rows":{"title":{"ver":1,"val":"  在Quoton \n实现样式  "}}}}"#
+        expect(DSHSessionTitles.decodeTitle(Data(titleJSON.utf8)) == "在Quoton 实现样式", "title value is collapsed")
         expect(DSHSessionTitles.decodeTitle(Data(#"{"record":{"rows":{}}}"#.utf8)) == nil, "missing title is nil")
         expect(DSHSessionTitles.normalise(String(repeating: "x", count: 60))?.hasSuffix("…") == true, "long titles are truncated")
         let cache = #"{"ok":true,"days":[{"date":"2026-11-13","models":[{"model":"deepseek-account/deepseek-flash","tokens":1000,"inputTokens":100,"cacheReadTokens":900},{"model":"openai/gpt-6.1-sol","tokens":5000,"inputTokens":5000,"cacheReadTokens":0}]}]}"#

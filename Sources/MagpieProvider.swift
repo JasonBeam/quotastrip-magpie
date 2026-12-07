@@ -29,6 +29,10 @@ struct MagpieQuota: Equatable {
     /// 有真实窗口且无 error 才算「可用」；qwen 未登录时 windows=[] + error。
     var isUsable: Bool { error == nil && !windows.isEmpty }
 
+    /// A transient provider error can arrive beside Magpie's last good
+    /// windows. They remain worth showing, labeled stale.
+    var hasQuotaWindows: Bool { !windows.isEmpty }
+
     func window(named name: String) -> MagpieWindow? {
         windows.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
     }
@@ -136,6 +140,7 @@ enum MagpieDecode {
         let input: Int64
         let output: Int64
         let cacheRead: Int64
+        let cacheWrite: Int64
         let ms: Int64
         let status: Int
         let source: String?
@@ -145,7 +150,7 @@ enum MagpieDecode {
 
         /// 日志导入行（source=="log"，ms==0）没有计时，不能算 tok/s。
         var hasTiming: Bool { ms > 0 && source != "log" }
-        var totalTokens: Int64 { input + output + cacheRead }
+        var totalTokens: Int64 { input + output + cacheRead + cacheWrite }
         /// DSH 用量口径的缓存命中率：cacheRead / (input + cacheRead)。
         var cacheHitPercent: Double? {
             let denominator = input + cacheRead
@@ -181,6 +186,7 @@ enum MagpieDecode {
                               input: int64("in"),
                               output: int64("out"),
                               cacheRead: int64("cache_read"),
+                              cacheWrite: int64("cache_write"),
                               ms: int64("ms"),
                               status: (raw["status"] as? NSNumber)?.intValue ?? 0,
                               source: raw["source"] as? String,
@@ -189,7 +195,7 @@ enum MagpieDecode {
         }
     }
 
-    /// 当日合计（series 里 label 匹配今天），input+output+cacheRead。
+    /// 当日合计（series 里 label 匹配今天），input+output+cacheRead+cacheWrite。
     /// 用 /v1/magpie/usage/requests 的 series：它是网关实时行 + DSH 导入日志的合并口径，
     /// 与 Magpie App「今日」大数字一致；/v1/magpie/usage 的 series 只含网关行（会少 DSH 部分）。
     /// 两边同一 response_id 已由 Magpie 去重，这里不再叠加任何本地读数，避免重复计数。
@@ -205,7 +211,7 @@ enum MagpieDecode {
             func int64(_ key: String) -> Int64 {
                 (day[key] as? NSNumber).flatMap { $0.int64Value >= 0 ? $0.int64Value : nil } ?? 0
             }
-            return int64("input") + int64("output") + int64("cache_read")
+            return int64("input") + int64("output") + int64("cache_read") + int64("cache_write")
         }
         return nil
     }
@@ -232,14 +238,14 @@ enum MagpieDecode {
             func int64(_ key: String) -> Int64 {
                 (day[key] as? NSNumber).flatMap { $0.int64Value >= 0 ? $0.int64Value : nil } ?? 0
             }
-            total += int64("input") + int64("output") + int64("cache_read")
+            total += int64("input") + int64("output") + int64("cache_read") + int64("cache_write")
             matched = true
         }
         return matched ? total : nil
     }
 
     /// 近 7 天（旧→新）的合并口径 token 序列，AI 用量卡折线图用。
-    /// 返回 (本地日期 "yyyy-MM-dd", input+output+cache_read)；缺记录的那天补 0。
+    /// 返回 (本地日期 "yyyy-MM-dd", input+output+cache_read+cache_write)；缺记录的那天补 0。
     /// series 里没有近 7 天的任何一天时返回 nil（整体回退 DSH，不画半截假图）。
     static func decodeUsageRecentDays(_ data: Data, now: Date = Date())
         -> (labels: [String], tokens: [Int64])? {
@@ -255,7 +261,7 @@ enum MagpieDecode {
             func int64(_ key: String) -> Int64 {
                 (day[key] as? NSNumber).flatMap { $0.int64Value >= 0 ? $0.int64Value : nil } ?? 0
             }
-            byDay[calendar.startOfDay(for: date)] = int64("input") + int64("output") + int64("cache_read")
+            byDay[calendar.startOfDay(for: date)] = int64("input") + int64("output") + int64("cache_read") + int64("cache_write")
         }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -387,7 +393,7 @@ enum MagpieDecode {
             }
             let calls = (item["calls"] as? NSNumber).flatMap { $0.intValue >= 0 ? $0.intValue : nil } ?? 0
             out.append(HeatDay(label: formatter.string(from: date),
-                               tokens: int64("input") + int64("output") + int64("cache_read"),
+                               tokens: int64("input") + int64("output") + int64("cache_read") + int64("cache_write"),
                                calls: calls, cost: number(item["cost"])))
         }
         return out.isEmpty ? nil : out
@@ -422,7 +428,7 @@ enum MagpieDecode {
             func int64(_ key: String) -> Int64 {
                 (row[key] as? NSNumber).flatMap { $0.int64Value >= 0 ? $0.int64Value : nil } ?? 0
             }
-            let tokens = int64("in") + int64("out") + int64("cache_read")
+            let tokens = int64("in") + int64("out") + int64("cache_read") + int64("cache_write")
             guard tokens > 0 else { continue }
             let existing = byDay[dateStr] ?? (0, 0, 0)
             byDay[dateStr] = (existing.tokens + tokens, existing.calls + 1, existing.cost)
@@ -686,8 +692,26 @@ final class MagpieProvider {
         var qwenToday: MagpieDecode.QwenUsage?
         /// Kimi Code 供应商今日消耗；从同一响应的 by.provider.kimi 读取。
         var kimiToday: MagpieDecode.QwenUsage?
+        /// 千帆供应商今日消耗；同一响应的 by.provider.qianfan。
+        var qianfanToday: MagpieDecode.QwenUsage?
+        /// DeepSeek 官方供应商，不包括千问或千帆渠道的同名模型。
+        var deepSeekToday: MagpieDecode.QwenUsage?
         var error: String?
         var stale = false
+    }
+
+    /// The Touch Bar stamps the whole provider as stale. A stale fallback source
+    /// must not taint a fresh Magpie reading, especially when Magpie owns today's
+    /// token total and the DSH fallback is not being used.
+    static func touchBarStale(quotaStale: Bool, activity: Activity,
+                              fallbackStale: Bool) -> Bool {
+        let todayStale: Bool
+        if activity.todayTotal == nil {
+            todayStale = activity.stale || fallbackStale
+        } else {
+            todayStale = activity.stale
+        }
+        return quotaStale || todayStale
     }
 
     private var activityGood: Activity?
@@ -813,6 +837,12 @@ final class MagpieProvider {
            let qwenData = get(session, qwenURL) {
             result.qwenToday = MagpieDecode.decodeQwenUsageToday(qwenData)
             result.kimiToday = MagpieDecode.decodeProviderUsageToday(qwenData, provider: "kimi")
+            result.qianfanToday = MagpieDecode.decodeProviderUsageToday(qwenData, provider: "qianfan")
+        }
+        // modelAt 受供应商筛选影响，不能从 qwen 的响应推断 DeepSeek 模型明细。
+        if let deepSeekURL = URL(string: "v1/magpie/usage/requests?limit=1&period=today&provider=deepseek", relativeTo: origin),
+           let deepSeekData = get(session, deepSeekURL) {
+            result.deepSeekToday = MagpieDecode.decodeProviderUsageToday(deepSeekData, provider: "deepseek")
         }
         return .ok(result)
     }

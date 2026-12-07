@@ -16,3 +16,15 @@ with tempfile.TemporaryDirectory(prefix="quotastrip-plan-tests-") as temporary:
         "-framework", "Security",
     ], check=True)
     subprocess.run([str(executable)], check=True)
+
+    web_executable = Path(temporary) / "qwen-web-cookie-tests"
+    subprocess.run([
+        *SWIFTC_CMD, "-swift-version", "5",
+        str(root / "Sources" / "QwenPlanModels.swift"),
+        str(root / "Sources" / "QwenWebCookieProvider.swift"),
+        str(root / "Tests" / "test-qwen-web-provider.swift"),
+        "-o", str(web_executable),
+        "-framework", "AppKit",
+        "-framework", "Security",
+    ], check=True)
+    subprocess.run([str(web_executable)], check=True)

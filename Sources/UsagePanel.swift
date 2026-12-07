@@ -71,9 +71,10 @@ struct UsageSnapshot: Equatable {
     /// 今日按模型拆分的 token（Codex 侧与 DeepSeek 侧分开），面板的「按模型」行用。
     var codexModelRows: [UsageModelRow] = []
     var deepSeekModelRows: [UsageModelRow] = []
-    /// 千帆（baidu-pzt）今天的模型行；面板第二行右侧那张卡用。
-    var qianfanModelRows: [UsageModelRow] = []
-    var qianfanTodayTokens: Int64?
+    /// 千帆月套餐与 Magpie 今日用量；与 DeepSeek 余额卡完全分开。
+    var qianfanQuotaRows: [UsageQuotaRow] = []
+    var qianfanQuotaStale = false
+    var magpieQianfanToday: MagpieDecode.QwenUsage?
     /// 今天所有 provider 的 token 合计：面板「AI 用量」大数字用它，跟 dsh-usage-stats 一致。
     var todayAllTokens: Int64?
     /// 本周（周一至今）全 provider 合并合计（Magpie 口径）：Codex 卡右上角小字。
@@ -85,9 +86,11 @@ struct UsageSnapshot: Equatable {
     /// 账户累计已花 = 账户累计持有 − 当前余额。缺任一真实字段时为 nil。
     var deepSeekSpentText: String?
     var deepSeekTotalHeldText: String?
-    /// 千问 Token Plan 月度额度（直连只读用量接口）；nil 时整卡隐藏。
+    /// 千问 Token Plan 额度（新鲜官网 Cookie、Magpie 本机额度）；nil 时整卡隐藏。
     var qwenPlan: QwenPlan?
     var qwenPlanStale = false
+    var qwenCookieConfigured = false
+    var qwenCookieMessage: String?
     /// Magpie 千问供应商今日消耗（provider=qwen）；nil 时该卡隐藏。
     var magpieQwenToday: MagpieDecode.QwenUsage?
     /// Magpie Kimi Code 供应商今日消耗（by.provider.kimi）；nil 时该卡隐藏。
@@ -111,6 +114,8 @@ struct UsageSnapshot: Equatable {
     /// Codex 重置券与 credits（来自 Magpie quotas，字符串原样）。
     var codexResetsCount = 0
     var codexCreditsText: String?
+    /// 官网 Cookie 与 Magpie qwen 的口径差异提示（>1pp）。
+    var qwenCrossCheckNote: String?
     var updatedAt: Date?
 }
 
@@ -124,13 +129,45 @@ struct UsageMagpieProviderRow: Equatable {
 
 final class UsagePanelModel: ObservableObject {
     @Published var snapshot = UsageSnapshot()
+    /// 面板内容超过可视高度、进入滚动时为 true：内容右侧给滚动条让出留边，
+    /// 避免右对齐数值贴着（视觉上像被裁）overlay 滑块。
+    @Published var scrollable: Bool = false
+    /// Quiet Horizon uses the NSPanel ESC monitor as a navigation key first.
+    /// These are deliberately lightweight tokens rather than a second router.
+    @Published var horizonNavigationDepth = 0
+    @Published var horizonInspectorOpen = false
+    @Published var horizonEscapeRequest = 0
     /// 会话卡默认展开，收起状态记在 UserDefaults 里，下次打开保持。
     @Published var sessionsExpanded: Bool =
         UserDefaults.standard.object(forKey: "panelSessionsExpanded") as? Bool ?? true
+    /// Touch Bar 预览用的实时读数：与 Touch Bar 栏位同一份 StripFeed，绝不各算一遍。
+    @Published var displayFeed = StripFeed()
+    /// Magpie 当前配置且受支持的供应商 id；只用于「可用」标注，不影响本地配置。
+    @Published var magpieConfigured: Set<String> = []
+    /// 千问官网 Cookie 的连接状态只在内存中发布；Cookie 原文永不进入 SwiftUI。
+    @Published var qwenCookieConfigured = false
+    @Published var qwenCookieMessage: String?
+    /// 显示管理卡默认展开；收起状态记在 UserDefaults 里，下次打开保持。
+    @Published var displayExpanded: Bool =
+        UserDefaults.standard.object(forKey: "panelDisplayExpanded") as? Bool ?? true
+
+    func toggleDisplay() {
+        displayExpanded.toggle()
+        UserDefaults.standard.set(displayExpanded, forKey: "panelDisplayExpanded")
+        onLayoutChange()
+    }
 
     func toggleSessions() {
         sessionsExpanded.toggle()
         UserDefaults.standard.set(sessionsExpanded, forKey: "panelSessionsExpanded")
+    }
+
+    func requestHorizonEscape() -> Bool {
+        guard horizonNavigationDepth > 0 || horizonInspectorOpen else {
+            return false
+        }
+        horizonEscapeRequest += 1
+        return true
     }
 
     var icon: (String) -> NSImage? = { _ in nil }
@@ -142,6 +179,12 @@ final class UsagePanelModel: ObservableObject {
     var onToggleFollow: () -> Void = {}
     var onSelectSession: (String) -> Void = { _ in }
     var onClearSession: () -> Void = {}
+    var onOpenMagpie: () -> Void = {}
+    var onExportReport: () -> Void = {}
+    var onConfigureQwenCookie: () -> Void = {}
+    var onClearQwenCookie: () -> Void = {}
+    var onOpenQwenUsage: () -> Void = {}
+    var onLayoutChange: () -> Void = {}
 }
 
 // MARK: - Formatting
@@ -199,7 +242,7 @@ enum UsageFormat {
 // MODELS_BAR 6 / MODELS_BAR_GAP 10 / PLOT 40）与 src/ui/theme.rs 的 Glass 皮肤
 // （pad 18·14·14、lane_gap 8、radius 24、meter 6 r3、Inter 13/12/13/40/15/13）。
 // 数字写法同样是它的：万/亿、千分位、「2 小时 10 分后重置」、¥ 两位小数。
-// 数据仍全部来自 QuotaStrip 自己的 provider，没有搬运它的数据模型或资源。
+// 数据仍全部来自 Quoton 自己的 provider。
 
 enum PanelStyle {
     /// 用户 2026-11-23 要求「缩一个三分之一的宽度」：720 → 480。
@@ -249,12 +292,19 @@ enum PanelStyle {
     static let boardGap: CGFloat = 20
     static let laneWidth: CGFloat = (width - 2 * pad - boardGap) / 2
     static let laneInner: CGFloat = laneWidth
-    static let fullInner: CGFloat = width - 2 * pad
+    /// 面板进入滚动时，内容右侧给 overlay 滚动条让出的留边（控制器写入）。
+    /// 不留这条边时右对齐数值的墨迹会贴到滑块左缘，肉眼读作「被裁」。
+    static var scrollGutter: CGFloat = 0
+    static let scrollGutterMax: CGFloat = 12
+    static var fullInner: CGFloat { width - 2 * pad - scrollGutter }
 }
 
 /// Glance 的两套配色：暗色是白字 95/68/46%，浅色是黑字 86/58/42%。
 struct PanelSkin {
     var dark: Bool
+    /// Optional surface-specific accent. Existing callers keep their original
+    /// colors; experimental skins can opt into the same product language.
+    var selectionInk: Color? = nil
 
     var text: Color { dark ? Color.white.opacity(0.95) : Color.black.opacity(0.86) }
     var text2: Color { dark ? Color.white.opacity(0.70) : Color.black.opacity(0.66) }
@@ -277,6 +327,7 @@ struct PanelSkin {
             return dark ? Color(red: 0.482, green: 0.569, blue: 1.0)
                         : Color(red: 0.302, green: 0.420, blue: 0.996)
         case .ai:
+            if let selectionInk { return selectionInk }
             return dark ? Color(red: 0.239, green: 0.608, blue: 1.0)
                         : Color(red: 0.039, green: 0.478, blue: 1.0)
         }
@@ -394,37 +445,51 @@ enum GlanceFormat {
 
 struct UsagePanelView: View {
     @ObservedObject var model: UsagePanelModel
+    @ObservedObject private var displayPublisher = DisplayConfigPublisher.shared
     @Environment(\.colorScheme) private var scheme
 
     private var skin: PanelSkin { PanelSkin(dark: scheme == .dark) }
 
+    @ViewBuilder
     var body: some View {
-        let rowHeight = max(todayCardHeight, codexCardHeight)
+#if QS_COCKPIT
+        if let arcade = ArcadeCockpitExperiment.design {
+            UsageArcadeView(model: model, layout: arcade)
+        } else if let layout = CockpitExperiment.design {
+            UsageCockpitView(model: model, layout: layout)
+        } else {
+#if QS_DASHBOARD
+            if let design = DashboardExperiment.design {
+                UsageDashboardView(model: model, design: design)
+            } else {
+                legacyDashboard
+            }
+#else
+            legacyDashboard
+#endif
+        }
+#else
+#if QS_DASHBOARD
+        if let design = DashboardExperiment.design {
+            UsageDashboardView(model: model, design: design)
+        } else {
+            legacyDashboard
+        }
+#else
+        legacyDashboard
+#endif
+#endif
+    }
+
+    private var legacyDashboard: some View {
         return VStack(alignment: .leading, spacing: PanelStyle.sectionGap) {
-            HStack(alignment: .top, spacing: PanelStyle.boardGap) {
-                // 顶对齐 + 底行前留弹性 spacer：两列底行（workingRow / pairs）落在同一 y。
-                todayCard.frame(width: PanelStyle.laneWidth, height: rowHeight, alignment: .top)
-                codexCard.frame(width: PanelStyle.laneWidth, height: rowHeight, alignment: .top)
+            todayCard
+            ForEach(DisplayConfig.shared.visibleProviders(.panel), id: \.self) { provider in
+                panelProviderCards(provider)
             }
-            // 千帆不是另一张卡：它的用量直接接在 DeepSeek 的模型行下面。
-            deepSeekCard
-            // 千问 Token Plan：没有数据时整卡不出现，不留空卡。
-            if model.snapshot.qwenPlan != nil {
-                qwenPlanCard
-            }
-            if !model.snapshot.kimiQuotaRows.isEmpty {
-                kimiQuotaCard
-            }
-            // Magpie 千问供应商消耗（今日，provider=qwen）：跟在 Token Plan 卡下面。
-            if model.snapshot.magpieQwenToday != nil {
-                magpieQwenCard
-            }
-            if model.snapshot.magpieKimiToday != nil {
-                magpieKimiCard
-            }
-            // Magpie 用量热力图（整段历史、一天一格，与 App 同窗口）：无数据时整卡不出现。
-            if model.snapshot.magpieHeatDays.contains(where: { $0.tokens > 0 }) {
-                heatmapCard(model.snapshot.magpieHeatDays)
+            displayConfigCard
+            if !model.qwenCookieConfigured || model.qwenCookieMessage != nil {
+                qwenCookieSetupCard
             }
             // 会话卡与千问「今日本地」行已按用户要求下线（Magpie 已覆盖这两块读数）；
             // 会话卡实现保留在下方，需要时把 sessionsCard 加回这里即可。
@@ -432,35 +497,41 @@ struct UsagePanelView: View {
         .padding(.horizontal, PanelStyle.pad)
         .padding(.vertical, PanelStyle.padTop)
         .fixedSize(horizontal: false, vertical: true)
+        // 滚动时右对齐数值与滚动条滑块之间必须有可见空隙；
+        // fullInner 同步收缩，热力图格子/预览/行夹制都按收缩后的内宽计算。
+        .padding(.trailing, PanelStyle.scrollGutter)
         .frame(width: PanelStyle.width, alignment: .leading)
-        // 一整块连续磨砂底：桌面从背后透上来，区块靠留白分层。
-        .background(Group {
-            if PanelStyle.nativeGlass {
-                // 背景由窗口里的 NSGlassEffectView 实时折射，SwiftUI 这边必须是全透明，
-                // 否则等于在玻璃上又糊一层色板。
-                Color.clear
-            } else {
-                ZStack {
-                    VisualEffectBackground()
-                    panelWash
-                }
+        .background(PixelPanelShape().fill(skin.dark ? Color(red: 0.102, green: 0.110, blue: 0.173) : Color(red: 0.96, green: 0.95, blue: 0.90)))
+        .clipShape(PixelPanelShape())
+        .overlay(PixelPanelShape().stroke(skin.dark ? Color(red: 0.39, green: 0.42, blue: 0.53) : Color(red: 0.35, green: 0.37, blue: 0.43), lineWidth: 2).allowsHitTesting(false))
+    }
+
+    /// 面板显示清单真正决定供应商卡片，而不只是改变配置页的选中颜色。
+    /// 一张供应商可以有多块真实详情卡，但仍只有一个显示开关与一个排序项。
+    @ViewBuilder
+    private func panelProviderCards(_ provider: String) -> some View {
+        switch provider {
+        case "codex":
+            codexCard
+        case "deepseek":
+            deepSeekCard
+        case "magpie":
+            if model.snapshot.magpieHeatDays.contains(where: { $0.tokens > 0 }) {
+                heatmapCard(model.snapshot.magpieHeatDays)
             }
-        })
-        // 系统玻璃的边缘高光在无边框面板里偏弱，补一层很薄的受光/内阴影，
-        // 压在白色窗口上时也能读出「这是一块玻璃」而不是白卡片。
-        .overlay(GlassSheen(dark: skin.dark, strong: PanelStyle.nativeGlass))
-        .clipShape(RoundedRectangle(cornerRadius: PanelStyle.radius, style: .continuous))
-        // 玻璃边缘：上沿受光更亮、下沿更暗，1pt 的渐变描边把「厚度」读出来。
-        .overlay(RoundedRectangle(cornerRadius: PanelStyle.radius, style: .continuous)
-            .strokeBorder(
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.white.opacity(skin.dark ? 0.28 : 0.85), location: 0.0),
-                        .init(color: skin.outline, location: 0.45),
-                        .init(color: (skin.dark ? Color.white : Color.black).opacity(skin.dark ? 0.10 : 0.12), location: 1.0),
-                    ],
-                    startPoint: .top, endPoint: .bottom),
-                lineWidth: 1))
+        case "qwen":
+            if model.snapshot.qwenPlan != nil { qwenPlanCard }
+            if model.snapshot.magpieQwenToday != nil { magpieQwenCard }
+        case "kimi":
+            if !model.snapshot.kimiQuotaRows.isEmpty { kimiQuotaCard }
+            if model.snapshot.magpieKimiToday != nil { magpieKimiCard }
+        case "qianfan":
+            if !model.snapshot.qianfanQuotaRows.isEmpty || model.snapshot.magpieQianfanToday != nil {
+                qianfanCard
+            }
+        default:
+            EmptyView()
+        }
     }
 
     /// 参考图里整块 Board 都带着一层很淡的品牌色渐变（Claude 那边的暖色、
@@ -531,7 +602,7 @@ struct UsagePanelView: View {
                 Spacer().frame(width: 7)
             }
             Text(title)
-                .font(.system(size: PanelStyle.title, weight: .semibold))
+                .font(.system(size: PanelStyle.title, weight: .semibold, design: .monospaced))
                 .foregroundColor(skin.text)
                 .lineLimit(1)
             if let device, !device.isEmpty {
@@ -562,17 +633,13 @@ struct UsagePanelView: View {
                                                ?? model.snapshot.deepSeekTodayTokens)
         return card {
             VStack(alignment: .leading, spacing: 0) {
-                head(title: L("AI usage", "AI 用量"),
-                     aside: L("Today", "今日"))
+                head(title: L("All providers", "全部供应商"),
+                     aside: L("Today", "今日"), symbol: "chart.bar.fill",
+                     trailing: AnyView(PixelStar().padding(.leading, 8)))
                 Spacer().frame(height: PanelStyle.blockGap)
                 HStack(alignment: .bottom, spacing: 0) {
                     HStack(alignment: .lastTextBaseline, spacing: 3) {
-                        Text(tokens.figure)
-                            .font(.system(size: PanelStyle.figure, weight: .semibold))
-                            .kerning(PanelStyle.figure * -0.035)
-                            .foregroundColor(skin.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                        PanelPixelFigure(text: tokens.figure, color: skin.text)
                         Text(tokens.unit)
                             .font(.system(size: PanelStyle.unit, weight: .medium))
                             .foregroundColor(skin.text2)
@@ -580,11 +647,17 @@ struct UsagePanelView: View {
                     }
                     Spacer(minLength: 8)
                     UsageAreaChart(values: model.snapshot.recentDayTokens, tint: skin.ink(.ai))
-                        .frame(width: 72, height: PanelStyle.plot)
-                        .help(L("Last 7 days", "近 7 日"))
+                        .frame(width: 112, height: PanelStyle.plot)
+                        .help(L("Last 7 days across all providers", "全部供应商近 7 日"))
                 }
                 .frame(height: PanelStyle.plot, alignment: .bottom)
-                Spacer(minLength: PanelStyle.sourceGap)
+                Spacer().frame(height: PanelStyle.blockGap)
+                if let week = model.snapshot.weekAllTokens {
+                    pairs([(L("This week", "本周合计"), GlanceFormat.short(week)),
+                           (L("Today", "今日合计"),
+                            model.snapshot.todayAllTokens.map { GlanceFormat.short($0) } ?? "—")])
+                }
+                Spacer(minLength: PanelStyle.blockGap)
                 workingRow
             }
         }
@@ -638,12 +711,10 @@ struct UsagePanelView: View {
     // MARK: Codex 卡（Windows / Models / Pairs）
 
     private var codexCard: some View {
-        // 右上角小字：本周总用量（Magpie 合并口径，周一至今），不再显示 Codex 单日数。
-        let weekAside = model.snapshot.weekAllTokens.map { L("Week ", "本周 ") + GlanceFormat.short($0) }
         return card {
             VStack(alignment: .leading, spacing: 0) {
                 head(title: "Codex",
-                     aside: weekAside,
+                     aside: L("Subscription", "订阅额度"),
                      icon: "codex-logo")
                 Spacer().frame(height: PanelStyle.blockGap)
                 windows(model.snapshot.codexRows, brand: .codex)
@@ -690,9 +761,9 @@ struct UsagePanelView: View {
                      device: "API",
                      aside: GlanceFormat.relative(model.snapshot.updatedAt),
                      icon: "deepseek-logo")
-                if !sourceModelRows.isEmpty {
+                if !model.snapshot.deepSeekModelRows.isEmpty {
                     Spacer().frame(height: PanelStyle.blockGap)
-                    mixedModels(sourceModelRows)
+                    models(model.snapshot.deepSeekModelRows, brand: .deepSeek)
                 }
                 Spacer().frame(height: PanelStyle.blockGap)
                 pairs([(L("Balance", "余额"),
@@ -703,75 +774,58 @@ struct UsagePanelView: View {
         }
     }
 
-    /// DeepSeek 官方行在前，千帆（baidu-pzt）紧接下一行，同一条份额条里按品牌着色。
-    private var sourceModelRows: [(UsageModelRow, PanelBrand)] {
-        let deepSeek = model.snapshot.deepSeekModelRows.map { ($0, PanelBrand.deepSeek) }
-        let qianfan = model.snapshot.qianfanModelRows.map { ($0, PanelBrand.ai) }
-        // deepseek-account 与 deepseek-official 会报同一个模型名（如 deepseek-flash），
-        // 直接拼接会出现两行同名不同数字；这里按显示名合并，品牌取贡献更大的那一路。
-        var merged: [String: (UsageModelRow, PanelBrand)] = [:]
-        for (row, brand) in deepSeek + qianfan {
-            let key = mixedModelName(row.name, brand: brand)
-            if let existing = merged[key] {
-                let total = existing.0.tokens + row.tokens
-                let winner = row.tokens > existing.0.tokens ? brand : existing.1
-                merged[key] = (UsageModelRow(name: key, tokens: total), winner)
-            } else {
-                merged[key] = (UsageModelRow(name: key, tokens: row.tokens), brand)
-            }
-        }
-        return merged.values.sorted { $0.0.tokens > $1.0.tokens }
-    }
+    // MARK: 千问官网 Cookie 连接
 
-    private func mixedModels(_ rows: [(UsageModelRow, PanelBrand)]) -> some View {
-        let top = Array(rows.prefix(4))
-        let total = max(top.reduce(Int64(0)) { $0 + max(0, $1.0.tokens) }, 1)
-        return VStack(alignment: .leading, spacing: 0) {
-            sharesMixed(top, total: total)
-                .frame(height: PanelStyle.modelsBar)
-            Spacer().frame(height: PanelStyle.modelsBarGap)
-            ForEach(Array(top.enumerated()), id: \.offset) { index, item in
-                HStack(spacing: 0) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(skin.ink(item.1).opacity(1 - Double(index) * 0.12))
-                        .frame(width: 8, height: 8)
-                    Spacer().frame(width: 14)
-                    Text(mixedModelName(item.0.name, brand: item.1))
-                        .font(.system(size: PanelStyle.small, weight: .medium))
-                        .foregroundColor(skin.text2)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text(GlanceFormat.short(item.0.tokens))
-                        .font(.system(size: PanelStyle.small, weight: .medium))
-                        .foregroundColor(skin.text)
-                        .lineLimit(1)
-                }
-                .frame(height: PanelStyle.line)
-                .padding(.bottom, index == top.count - 1 ? 0 : PanelStyle.rowGap)
-            }
-        }
-    }
-
-    private func sharesMixed(_ rows: [(UsageModelRow, PanelBrand)], total: Int64) -> some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule().fill(skin.track)
-                HStack(spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { index, item in
-                        Rectangle()
-                            .fill(skin.ink(item.1).opacity(1 - Double(index) * 0.12))
-                            .frame(width: max(0, CGFloat(max(0, item.0.tokens)) / CGFloat(total)) * proxy.size.width)
+    private var qwenCookieSetupCard: some View {
+        card {
+            VStack(alignment: .leading, spacing: 0) {
+                head(title: L("Qwen Token Plan", "千问 Token Plan"),
+                     aside: model.qwenCookieConfigured
+                        ? L("Reconnect", "需要重新连接")
+                        : L("Not connected", "未连接"),
+                     symbol: "link")
+                Spacer().frame(height: PanelStyle.blockGap)
+                Text(model.qwenCookieConfigured
+                    ? (model.qwenCookieMessage ?? L(
+                        "The saved official Cookie can no longer read quota. Paste a fresh Cookie after signing in again.",
+                        "已保存的官网 Cookie 暂时读不到额度。重新登录后请粘贴新的 Cookie。"))
+                    : L(
+                        "Sign in to the Qwen console in Safari, then paste the request Cookie once. Quoton stores it in Keychain and reads quota only.",
+                        "先在 Safari 登录千问控制台，再粘贴一次请求 Cookie。Quoton 只会把它保存到钥匙串并执行只读额度查询。"))
+                    .font(.system(size: PanelStyle.small, weight: .medium))
+                    .foregroundColor(skin.text2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer().frame(height: PanelStyle.blockGap)
+                HStack(spacing: 8) {
+                    cookieActionButton(
+                        model.qwenCookieConfigured
+                            ? L("Replace Cookie", "更换 Cookie")
+                            : L("Connect Cookie", "连接 Cookie"),
+                        action: model.onConfigureQwenCookie)
+                    cookieActionButton(L("Open official page", "打开官网"),
+                                       action: model.onOpenQwenUsage)
+                    if model.qwenCookieConfigured {
+                        cookieActionButton(L("Disconnect", "断开"),
+                                           action: model.onClearQwenCookie)
                     }
+                    Spacer(minLength: 0)
                 }
-                .clipShape(Capsule())
             }
         }
     }
 
-    /// 千帆的行前面带一个「千帆 · 」，读者一眼知道它来自另一个供应商。
-    private func mixedModelName(_ name: String, brand: PanelBrand) -> String {
-        let short = shortModelName(name)
-        return brand == .ai ? short : short
+    private func cookieActionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: PanelStyle.small, weight: .semibold))
+                .foregroundColor(skin.text)
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background(Capsule().fill(skin.track.opacity(0.72)))
+                .overlay(Capsule().strokeBorder(skin.rule, lineWidth: 0.7))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: 千问 Token Plan 卡（月度额度；nil 时由 body 整卡隐藏）
@@ -783,28 +837,31 @@ struct UsagePanelView: View {
             VStack(alignment: .leading, spacing: 0) {
                 head(title: L("Qwen Token Plan", "千问 Token Plan"),
                      aside: qwenPlanAside(plan, stale: stale),
-                     symbol: "sparkles")
+                     icon: "qwen-logo")
                 if let plan {
                     Spacer().frame(height: PanelStyle.blockGap)
                     qwenPlanBlock(plan)
+                }
+                if let note = model.snapshot.qwenCrossCheckNote {
+                    Spacer().frame(height: 2)
+                    Text(note)
+                        .font(.system(size: PanelStyle.small, weight: .medium))
+                        .foregroundColor(.orange)
+                        .lineLimit(2)
                 }
             }
         }
     }
 
-    /// 剩余百分比和重置时间。
+    /// 剩余% + 上限/重置。
     private func qwenPlanBlock(_ plan: QwenPlan) -> some View {
         let window = plan.monthlyWindow
         let stale = model.snapshot.qwenPlanStale || plan.isStale()
         return VStack(alignment: .leading, spacing: 2) {
             if let window {
                 HStack(alignment: .bottom, spacing: 0) {
-                    Text(UsageFormat.percent(window.remainingPercent))
-                        .font(.system(size: PanelStyle.figure, weight: .semibold))
-                        .kerning(PanelStyle.figure * -0.035)
-                        .foregroundColor(skin.text)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
+                    PanelPixelFigure(text: UsageFormat.percent(window.remainingPercent),
+                                     color: window.remainingPercent <= 10 ? skin.signal : skin.text)
                         .opacity(stale ? 0.45 : 1)
                     Spacer().frame(width: 10)
                     VStack(alignment: .leading, spacing: 2) {
@@ -822,6 +879,10 @@ struct UsagePanelView: View {
                     Spacer(minLength: 0)
                 }
                 .frame(height: PanelStyle.plot, alignment: .bottom)
+                PixelQuotaRail(percent: window.remainingPercent,
+                               tint: window.remainingPercent <= 10 ? skin.signal : (skin.dark ? Color(red: 0.984, green: 0.816, blue: 0) : Color(red: 0.58, green: 0.37, blue: 0.04)))
+                    .opacity(stale ? 0.45 : 1)
+                    .padding(.top, 5)
             }
         }
     }
@@ -832,15 +893,23 @@ struct UsagePanelView: View {
         var parts: [String] = []
         if !plan.plan.isEmpty { parts.append(plan.plan) }
         if !plan.status.isEmpty { parts.append(plan.status) }
+        if plan.source.contains("Cookie") || plan.source.contains("官网") {
+            parts.append(L("Official site", "官网"))
+        }
         if stale { parts.append(L("Stale", "过期")) }
         return parts.joined(separator: " · ")
     }
 
-    /// 「月度 Credits · 上限 80,000」；没有 limit 时只显示窗口名。
+    /// 「月度 Credits · 已用约 77,649 / 80,000」；没有 limit 时只显示窗口名。
     private func qwenPlanLimitLine(_ window: QwenPlanWindow) -> String {
         let label = window.label.isEmpty ? L("Monthly Credits", "月度 Credits") : window.label
         guard let limit = window.limit else { return label }
-        return label + " · " + L("cap ", "上限 ") + GlanceFormat.grouped(Int64(limit.rounded()))
+        let cap = GlanceFormat.grouped(Int64(limit.rounded()))
+        guard let used = window.usedCredits else {
+            return label + " · " + L("cap ", "上限 ") + cap
+        }
+        return label + " · " + L("used ~", "已用约 ")
+            + GlanceFormat.grouped(Int64(used.rounded())) + " / " + cap
     }
 
     /// 「12-16 重置」；没有 reset 时间就不占这一行。
@@ -870,6 +939,51 @@ struct UsagePanelView: View {
     private var magpieQwenCard: some View {
         magpieProviderCard(title: L("Qwen via Magpie", "千问 · Magpie"),
                            usage: model.snapshot.magpieQwenToday)
+    }
+
+    private var qianfanCard: some View {
+        card {
+            VStack(alignment: .leading, spacing: 0) {
+                head(title: L("QianFan Token Plan", "千帆 Token Plan"),
+                     aside: model.snapshot.qianfanQuotaStale ? L("Stale", "数据已过期") : L("Remaining + today", "额度与今日"), icon: "qianfan-logo")
+                if !model.snapshot.qianfanQuotaRows.isEmpty {
+                    Spacer().frame(height: PanelStyle.blockGap)
+                    qianfanQuotaBlock(model.snapshot.qianfanQuotaRows[0])
+                        .opacity(model.snapshot.qianfanQuotaStale ? 0.45 : 1)
+                    if let remaining = model.snapshot.qianfanQuotaRows[0].remainingPercent {
+                        PixelQuotaRail(percent: Double(remaining), tint: remaining <= 10 ? skin.signal : skin.ink(.ai))
+                            .opacity(model.snapshot.qianfanQuotaStale ? 0.45 : 1)
+                            .padding(.top, 5)
+                    }
+                }
+                if let usage = model.snapshot.magpieQianfanToday {
+                    Spacer().frame(height: PanelStyle.blockGap)
+                    models(usage.models.map { UsageModelRow(name: $0.name, tokens: $0.tokens) },
+                           brand: .ai)
+                }
+            }
+        }
+    }
+
+    private func qianfanQuotaBlock(_ row: UsageQuotaRow) -> some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            PanelPixelFigure(text: row.remainingPercent.map { "\(min(100, max(0, $0)))%" } ?? "—",
+                             color: (row.remainingPercent.map { $0 <= 10 } ?? false) ? skin.signal : skin.text)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("Month · remaining", "月套餐 · 剩余"))
+                    .font(.system(size: PanelStyle.small, weight: .medium))
+                    .foregroundColor(skin.text2)
+                if let reset = row.resetAt {
+                    Text(GlanceFormat.resetClock(reset, label: row.label))
+                        .font(.system(size: PanelStyle.small, weight: .medium))
+                        .foregroundColor(skin.text3)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(height: PanelStyle.plot, alignment: .bottom)
     }
 
     private var magpieKimiCard: some View {
@@ -913,6 +1027,10 @@ struct UsagePanelView: View {
         let gap: CGFloat = 3
         let available = PanelStyle.fullInner - labelWidth - 8
         let cell = max(6, min(14, (available - CGFloat(columns.count - 1) * gap) / CGFloat(max(columns.count, 1))))
+        // 网格真实宽度：格子 + 间隔；列数极多时格子被下限夹住会超宽，这里夹回可用宽度。
+        let pitch = cell + gap
+        let gridWidth = min(CGFloat(columns.count) * cell + CGFloat(max(columns.count - 1, 0)) * gap,
+                            available)
         return card {
             VStack(alignment: .leading, spacing: 0) {
                 head(title: L("Usage heatmap", "用量热力图"),
@@ -921,16 +1039,24 @@ struct UsagePanelView: View {
                      trailing: AnyView(heatLegend))
                 Spacer().frame(height: 8)
                 // 月份表头：每列周首日跨月时标「N月」，与 App 一致。
-                HStack(spacing: gap) {
+                // 月标（如「10月」≈20pt）比格子（≈10pt）宽：旧写法把 fixedSize 文本
+                // 塞进 cell 宽的 frame，墨迹溢出格子右缘，把整列理想宽度撑过 444，
+                // 面板右列因此被裁。改为按列号绝对定位，并把末月标夹在网格右缘内。
+                ZStack(alignment: .topLeading) {
                     ForEach(Array(columns.enumerated()), id: \.offset) { index, column in
-                        Text(heatMonthLabel(columns, index))
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundColor(skin.text3)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .frame(width: cell, alignment: .leading)
+                        let label = heatMonthLabel(columns, index)
+                        if !label.isEmpty {
+                            Text(label)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundColor(skin.text3)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .offset(x: min(CGFloat(index) * pitch,
+                                               max(0, gridWidth - heatMonthLabelWidth(label))))
+                        }
                     }
                 }
+                .frame(width: gridWidth, height: 12, alignment: .topLeading)
                 .padding(.leading, labelWidth + 8)
                 Spacer().frame(height: 4)
                 HStack(alignment: .top, spacing: 8) {
@@ -962,6 +1088,10 @@ struct UsagePanelView: View {
                             }
                         }
                     }
+                    // 列数极多时格子被 6pt 下限夹住会超宽：夹回网格宽度，超出部分裁掉，
+                    // 绝不让它把整列理想宽度撑过面板内宽。
+                    .frame(width: gridWidth, alignment: .topLeading)
+                    .clipped()
                     Spacer(minLength: 0)
                 }
                 Spacer().frame(height: PanelStyle.blockGap)
@@ -1157,6 +1287,14 @@ struct UsagePanelView: View {
         return month.hasPrefix("0") ? String(month.dropFirst()) + L("", "月") : month + L("", "月")
     }
 
+    /// 月标在 9pt medium 下的实际宽度：用于把最后一个月份标签夹在网格右缘内。
+    private func heatMonthLabelWidth(_ label: String) -> CGFloat {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 9, weight: .medium),
+        ]
+        return (label as NSString).size(withAttributes: attrs).width
+    }
+
     /// 把按日明细铺进「周一开头」的周列；不在序列里的格是 nil（空槽）。
     private func heatColumns(_ days: [MagpieDecode.HeatDay]) -> [[MagpieDecode.HeatDay?]] {
         var calendar = Calendar(identifier: .gregorian)
@@ -1250,6 +1388,14 @@ struct UsagePanelView: View {
     }
 
     // MARK: 会话卡
+
+    // MARK: 显示管理（Menu Bar / Touch Bar / 面板三区域独立配置）
+
+    /// 三块区域的显示配置卡：开关、拖拽排序、指标选择即时生效并持久化；
+    /// 只写 Quoton 自己的 UserDefaults，绝不改动 Magpie 的原始配置。
+    private var displayConfigCard: some View {
+        DisplayConfigCard(model: model, skin: skin)
+    }
 
     private var sessionsCard: some View {
         card {
@@ -1565,6 +1711,127 @@ struct UsagePanelView: View {
     }
 }
 
+private struct PixelPanelShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let step: CGFloat = 5
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + step * 2, y: rect.minY + 1))
+        path.addLines([
+            CGPoint(x: rect.maxX - step * 2, y: rect.minY + 1),
+            CGPoint(x: rect.maxX - step * 2, y: rect.minY + step),
+            CGPoint(x: rect.maxX - step, y: rect.minY + step),
+            CGPoint(x: rect.maxX - step, y: rect.minY + step * 2),
+            CGPoint(x: rect.maxX - 1, y: rect.minY + step * 2),
+            CGPoint(x: rect.maxX - 1, y: rect.maxY - step * 2),
+            CGPoint(x: rect.maxX - step, y: rect.maxY - step * 2),
+            CGPoint(x: rect.maxX - step, y: rect.maxY - step),
+            CGPoint(x: rect.maxX - step * 2, y: rect.maxY - step),
+            CGPoint(x: rect.maxX - step * 2, y: rect.maxY - 1),
+            CGPoint(x: rect.minX + step * 2, y: rect.maxY - 1),
+            CGPoint(x: rect.minX + step * 2, y: rect.maxY - step),
+            CGPoint(x: rect.minX + step, y: rect.maxY - step),
+            CGPoint(x: rect.minX + step, y: rect.maxY - step * 2),
+            CGPoint(x: rect.minX + 1, y: rect.maxY - step * 2),
+            CGPoint(x: rect.minX + 1, y: rect.minY + step * 2),
+            CGPoint(x: rect.minX + step, y: rect.minY + step * 2),
+            CGPoint(x: rect.minX + step, y: rect.minY + step),
+            CGPoint(x: rect.minX + step * 2, y: rect.minY + step),
+        ])
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct PixelStar: View {
+    var body: some View {
+        Path { path in
+            let rows = [0b00100, 0b01110, 0b11111, 0b01110, 0b01010]
+            for (row, bits) in rows.enumerated() {
+                for column in 0..<5 where bits & (1 << (4 - column)) != 0 {
+                    path.addRect(CGRect(x: column * 2, y: row * 2, width: 2, height: 2))
+                }
+            }
+        }
+        .fill(Color(red: 0.984, green: 0.816, blue: 0))
+        .frame(width: 10, height: 10)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct PixelQuotaRail: View {
+    let percent: Double
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<24, id: \.self) { index in
+                let amount = min(1, max(0, min(100, max(0, percent)) * 24 / 100 - Double(index)))
+                ZStack(alignment: .leading) {
+                    SwiftUI.Rectangle().fill(tint.opacity(0.16))
+                    SwiftUI.Rectangle().fill(tint).frame(width: 6 * amount)
+                }
+                .frame(width: 6, height: 4)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct PixelHUDButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .offset(y: configuration.isPressed ? 1 : 0)
+            .opacity(configuration.isPressed ? 0.8 : 1)
+    }
+}
+
+private struct PanelPixelFigure: View {
+    let text: String
+    let color: Color
+
+    private static let glyphs: [Character: [Int]] = [
+        "0": [7, 5, 5, 5, 7], "1": [2, 6, 2, 2, 7],
+        "2": [7, 1, 7, 4, 7], "3": [7, 1, 7, 1, 7],
+        "4": [5, 5, 7, 1, 1], "5": [7, 4, 7, 1, 7],
+        "6": [7, 4, 7, 5, 7], "7": [7, 1, 2, 2, 2],
+        "8": [7, 5, 7, 5, 7], "9": [7, 5, 7, 1, 7],
+        ".": [0, 0, 0, 0, 4], "-": [0, 0, 7, 0, 0],
+    ]
+
+    var body: some View {
+        let characters = Array(text.hasSuffix("%") ? String(text.dropLast()) : text)
+        let pitch: CGFloat = 5.1
+        HStack(alignment: .bottom, spacing: 2) {
+            ForEach(Array(characters.enumerated()), id: \.offset) { _, character in
+                if let rows = Self.glyphs[character] {
+                    Path { path in
+                        for (row, bits) in rows.enumerated() {
+                            for column in 0..<3 where bits & (1 << (2 - column)) != 0 {
+                                path.addRect(CGRect(x: CGFloat(column) * pitch, y: CGFloat(row) * pitch,
+                                                    width: 4.1, height: 4.1))
+                            }
+                        }
+                    }
+                    .fill(color)
+                    .frame(width: character == "." ? pitch : pitch * 3, height: pitch * 5)
+                } else {
+                    Text(String(character))
+                        .font(.system(size: PanelStyle.figure, weight: .semibold))
+                        .foregroundColor(color)
+                }
+            }
+            if text.hasSuffix("%") {
+                Text("%")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundColor(color)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(text))
+    }
+}
+
 // MARK: - 今日面积图（Glance 的 today 块：wash 填充 + 1.6 描边 + 末端 2.6 圆点）
 
 private extension EnvironmentValues {
@@ -1608,8 +1875,7 @@ struct UsageAreaChart: View {
         for point in points.dropFirst() { line.addLine(to: point) }
 
         return ZStack(alignment: .topLeading) {
-            area.fill(LinearGradient(gradient: Gradient(colors: [tint.opacity(0.34), tint.opacity(0.0)]),
-                                     startPoint: .top, endPoint: .bottom))
+            area.fill(tint.opacity(0.12))
             line.stroke(tint, lineWidth: 1.6)
             if let last = points.last {
                 Circle()
@@ -1704,24 +1970,67 @@ struct GlassSheen: View {
 /// 这样才不会带上 NSPopover 的箭头和它那套 11pt 圆角。
 final class UsagePanelController: NSObject {
     private final class GlassPanel: NSPanel {
-        override var canBecomeKey: Bool { false }
+        // A nonactivating panel can receive key events without activating the
+        // app when it is allowed to become key. Horizon needs this for the
+        // layered Escape behavior (inspector → overview → close).
+        override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
     }
 
     private let model: UsagePanelModel
     private let hosting: NSHostingController<UsagePanelView>
     private let panel: GlassPanel
+    private let scrollView = NSScrollView()
     private var outsideMonitor: Any?
     private var localMonitor: Any?
     private var resignObserver: NSObjectProtocol?
     private var pinned = false
     private var anchorRect: NSRect = .zero
     private weak var anchorButton: NSStatusBarButton?
+    private var surfaceWidth: CGFloat {
+#if QS_COCKPIT
+        if let arcade = ArcadeCockpitExperiment.design {
+            return arcade.surfaceWidth
+        }
+        if let cockpit = CockpitExperiment.design {
+            return cockpit.surfaceWidth
+        }
+#endif
+#if QS_DASHBOARD
+        return DashboardExperiment.design?.wideWidth ?? PanelStyle.width
+#else
+        return PanelStyle.width
+#endif
+    }
+
+    private var fixedHorizonHeight: CGFloat? {
+#if QS_COCKPIT
+        if ArcadeCockpitExperiment.design == .horizon {
+            return ArcadeCockpitLayout.horizon.fixedHeight
+        }
+#endif
+        return nil
+    }
 
     init(model: UsagePanelModel) {
         self.model = model
         self.hosting = NSHostingController(rootView: UsagePanelView(model: model))
-        self.panel = GlassPanel(contentRect: NSRect(x: 0, y: 0, width: PanelStyle.width, height: 400),
+#if QS_COCKPIT
+        let arcadeWidth = ArcadeCockpitExperiment.design?.surfaceWidth
+        let cockpitWidth = CockpitExperiment.design?.surfaceWidth
+#else
+        let arcadeWidth: CGFloat? = nil
+        let cockpitWidth: CGFloat? = nil
+#endif
+#if QS_DASHBOARD
+        let initialWidth = arcadeWidth
+            ?? cockpitWidth
+            ?? DashboardExperiment.design?.wideWidth
+            ?? PanelStyle.width
+#else
+        let initialWidth = arcadeWidth ?? cockpitWidth ?? PanelStyle.width
+#endif
+        self.panel = GlassPanel(contentRect: NSRect(x: 0, y: 0, width: initialWidth, height: 400),
                                 styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false)
         super.init()
@@ -1737,7 +2046,25 @@ final class UsagePanelController: NSObject {
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         panel.animationBehavior = .none
-        if #available(macOS 26.0, *) {
+        panel.becomesKeyOnlyIfNeeded = true
+        scrollView.drawsBackground = false
+        scrollView.backgroundColor = .clear
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.verticalScrollElasticity = .automatic
+        scrollView.horizontalScrollElasticity = .none
+        scrollView.autoresizingMask = [.width, .height]
+        scrollView.documentView = hosting.view
+#if QS_DASHBOARD
+        let useExperimentalGlass = arcadeWidth != nil || cockpitWidth != nil
+            || DashboardExperiment.design != nil
+#else
+        let useExperimentalGlass = arcadeWidth != nil || cockpitWidth != nil
+#endif
+        if #available(macOS 26.0, *), useExperimentalGlass {
             let glass = NSGlassEffectView()
             glass.cornerRadius = PanelStyle.radius
             // 调试用：QS_GLASS=regular|clear、QS_TINT=0…1 可以在不重编译的情况下对比透明档位。
@@ -1748,13 +2075,13 @@ final class UsagePanelController: NSObject {
                 let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
                 return dark ? NSColor(white: 0.05, alpha: tint) : NSColor(white: 1.0, alpha: tint)
             }
-            glass.frame = NSRect(x: 0, y: 0, width: PanelStyle.width, height: 460)
-            hosting.view.frame = glass.bounds
-            hosting.view.autoresizingMask = [.width, .height]
-            glass.contentView = hosting.view
+            glass.frame = NSRect(x: 0, y: 0, width: surfaceWidth, height: 460)
+            scrollView.frame = glass.bounds
+            glass.contentView = scrollView
             panel.contentView = glass
         } else {
-            panel.contentView = hosting.view
+            scrollView.frame = NSRect(x: 0, y: 0, width: surfaceWidth, height: 400)
+            panel.contentView = scrollView
         }
         hosting.view.wantsLayer = true
         hosting.view.layer?.masksToBounds = true
@@ -1777,11 +2104,9 @@ final class UsagePanelController: NSObject {
     }
 
     func show(relativeTo button: NSStatusBarButton) {
-        hosting.view.layoutSubtreeIfNeeded()
-        var size = hosting.view.fittingSize
-        if size.width < 200 || size.height < 200 {
-            size = NSSize(width: PanelStyle.width, height: 460)
-        }
+        let fitted = fittingContentSize()
+        let size = fittedPanelSize(for: fitted, button: button)
+        applyDocumentSize(fittedHeight: fitted.height, panelSize: size)
         panel.setContentSize(size)
         anchorButton = button
         if let window = button.window {
@@ -1794,25 +2119,98 @@ final class UsagePanelController: NSObject {
         }
         panel.alphaValue = 0
         panel.orderFrontRegardless()
+        // nonactivatingPanel keeps the current app in front; making this panel
+        // key only lets it receive the local Escape handler while open.
+        panel.makeKey()
+        scrollView.frame = panel.contentView?.bounds ?? NSRect(x: 0, y: 0,
+                                                               width: size.width,
+                                                               height: size.height)
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.12
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1
         }
         installMonitors()
-        // SwiftUI 的第一遍布局常常比 fittingSize 晚一拍，开窗后再校一次尺寸，
-        // 否则最后一行（例如「会话」标题）会被窗口下沿切掉。
-        DispatchQueue.main.async { self.resizeToFit() }
+        // SwiftUI 的第一遍布局常常比 fittingSize 晚一拍，开窗后再校一次，
+        // 但高度始终受屏幕可视区约束，超长内容进入滚动而不是被裁掉。
+        DispatchQueue.main.async { self.resizeToFit(preserveScroll: true) }
     }
 
-    private func resizeToFit() {
+    /// 显示设置或数据卡高度变化后通知面板重排；不需要重新打开状态栏。
+    func displayContentDidChange() {
         guard panel.isVisible else { return }
-        hosting.view.layoutSubtreeIfNeeded()
-        let fitted = hosting.view.fittingSize
-        guard fitted.height > 80, abs(fitted.height - panel.frame.height) > 0.5 else { return }
-        let origin = panel.frame.origin
-        panel.setContentSize(NSSize(width: PanelStyle.width, height: fitted.height))
-        panel.setFrameOrigin(origin)
+        DispatchQueue.main.async { self.resizeToFit(preserveScroll: true) }
+    }
+
+    private func fittingContentSize() -> NSSize {
+        if let fixedHorizonHeight {
+            return NSSize(width: surfaceWidth, height: fixedHorizonHeight)
+        }
+        var size = hosting.view.fittingSize
+        if size.width < 200 || size.height < 200 {
+            size = NSSize(width: surfaceWidth, height: 460)
+        }
+        size.width = surfaceWidth
+        return size
+    }
+
+    /// 内容再长也不能伸出屏幕。高度上限取状态栏按钮到屏幕底边之间的空间。
+    private func fittedPanelSize(for content: NSSize,
+                                 button: NSStatusBarButton?) -> NSSize {
+        guard let button,
+              let window = button.window,
+              let screen = window.screen ?? NSScreen.main else {
+            return NSSize(width: surfaceWidth, height: min(content.height, 720))
+        }
+        let buttonRect = window.convertToScreen(button.convert(button.bounds, to: nil))
+        let available = buttonRect.minY - screen.visibleFrame.minY - 12
+        return NSSize(width: surfaceWidth,
+                      height: min(content.height, max(320, available)))
+    }
+
+    private func applyDocumentSize(fittedHeight: CGFloat, panelSize: NSSize) {
+        let documentHeight = fixedHorizonHeight ?? max(fittedHeight, panelSize.height)
+        hosting.view.frame = NSRect(x: 0, y: 0, width: surfaceWidth,
+                                    height: documentHeight)
+        scrollView.hasVerticalScroller = fixedHorizonHeight == nil
+            && documentHeight > panelSize.height + 0.5
+        scrollView.contentView.drawsBackground = false
+        let gutter: CGFloat = scrollView.hasVerticalScroller ? PanelStyle.scrollGutterMax : 0
+        if PanelStyle.scrollGutter != gutter {
+            PanelStyle.scrollGutter = gutter
+        }
+        if model.scrollable != scrollView.hasVerticalScroller {
+            model.scrollable = scrollView.hasVerticalScroller
+            // 留边改变后内容理想宽度变化：下一拍重新适配面板高度，
+            // 避免高度按旧内宽算出来把最后一行裁掉。
+            DispatchQueue.main.async { self.resizeToFit(preserveScroll: true) }
+        }
+    }
+
+    private func resizeToFit(preserveScroll: Bool) {
+        guard panel.isVisible else { return }
+        let fitted = fittingContentSize()
+        guard fitted.height > 80 else { return }
+        let next = fittedPanelSize(for: fitted, button: anchorButton)
+        let oldOrigin = panel.frame.origin
+        let maxY = panel.frame.maxY
+        guard abs(next.height - panel.frame.height) > 0.5 else {
+            applyDocumentSize(fittedHeight: fitted.height, panelSize: next)
+            return
+        }
+        let visibleY = scrollView.contentView.bounds.origin.y
+        applyDocumentSize(fittedHeight: fitted.height, panelSize: next)
+        panel.setContentSize(next)
+        var y = maxY - next.height
+        if let visible = panel.screen?.visibleFrame {
+            y = max(visible.minY + 8, y)
+        }
+        panel.setFrameOrigin(NSPoint(x: oldOrigin.x, y: y))
+        let targetY = preserveScroll ? visibleY : 0
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
     func close() {
@@ -1843,7 +2241,11 @@ final class UsagePanelController: NSObject {
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self, self.panel.isVisible else { return event }
-            if event.type == .keyDown && event.keyCode == 53 { self.close(); return nil }
+            if event.type == .keyDown && event.keyCode == 53 {
+                if self.model.requestHorizonEscape() { return nil }
+                self.close()
+                return nil
+            }
             let point = NSEvent.mouseLocation
             // 点状态栏图标本身就是「收起」：吃掉这次点击，免得按钮再把面板打开一次。
             if self.anchorRect.contains(point) { self.close(); return nil }
@@ -1869,6 +2271,393 @@ final class UsagePanelController: NSObject {
     func update(_ snapshot: UsageSnapshot) {
         model.snapshot = snapshot
         guard panel.isVisible else { return }
-        DispatchQueue.main.async { self.resizeToFit() }
+        DispatchQueue.main.async { self.resizeToFit(preserveScroll: true) }
+    }
+}
+
+// MARK: - 显示管理卡（三区域独立配置 + Touch Bar 实时预览）
+
+/// Menu Bar / Touch Bar / 面板三个区域各自决定显示哪些供应商、顺序与指标。
+/// 配置写入 Quoton 自己的 UserDefaults；Magpie 的原始配置只读不改。
+struct DisplayConfigCard: View {
+    @ObservedObject var model: UsagePanelModel
+    let skin: PanelSkin
+    var availableWidth: CGFloat? = nil
+    @ObservedObject private var publisher = DisplayConfigPublisher.shared
+    @State private var surface: DisplaySurface = .touchBar
+    @State private var dragging: String?
+
+    private var config: DisplayConfig { DisplayConfig.shared }
+    private var innerWidth: CGFloat { availableWidth ?? PanelStyle.fullInner }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 7) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(skin.text2)
+                    .frame(width: 16, height: 16)
+                Text(L("Display", "显示"))
+                    .font(.system(size: PanelStyle.title, weight: .semibold))
+                    .foregroundColor(skin.text)
+                    .lineLimit(1)
+                Spacer()
+                Button(action: model.toggleDisplay) {
+                    Image(systemName: model.displayExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(skin.text3)
+                        .frame(width: 30, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L("Collapse / expand display settings", "收起 / 展开显示设置"))
+                .accessibilityLabel(Text(model.displayExpanded ? L("Collapse display settings", "收起显示设置")
+                                                               : L("Expand display settings", "展开显示设置")))
+            }
+            if model.displayExpanded {
+                Spacer().frame(height: PanelStyle.blockGap)
+                if surface == .touchBar {
+                    touchBarPreview
+                    Spacer().frame(height: PanelStyle.rowGap)
+                }
+                surfacePicker
+                Spacer().frame(height: PanelStyle.rowGap)
+                rows
+                Spacer().frame(height: PanelStyle.rowGap)
+                Text(surface == .panel
+                    ? L("Show, hide and reorder provider cards. Data and Magpie configuration are unchanged.",
+                        "显示、隐藏和拖动供应商卡片；数据保留，也不改动 Magpie 的配置。")
+                    : L("Hiding only affects this surface; data is kept and Magpie's own config is never edited.",
+                        "隐藏只影响该区域的显示；数据保留，也不改动 Magpie 的配置。"))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(skin.text3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 区域切换用自绘胶囊而不是系统 Picker：非激活面板里系统分段控件
+    /// 可能把选中文字画成白底白字，导致用户看不出当前操作的是哪个区域。
+    private var surfacePicker: some View {
+        HStack(spacing: 2) {
+            ForEach(DisplaySurface.allCases, id: \.self) { item in
+                let on = surface == item
+                Button {
+                    surface = item
+                } label: {
+                    Text(item.title)
+                        .font(.system(size: 11, weight: on ? .semibold : .medium))
+                        .foregroundColor(on ? (skin.dark ? .black : .white) : skin.text2)
+                        .frame(maxWidth: .infinity, minHeight: 25)
+                        .background(
+                            SwiftUI.Rectangle()
+                                .fill(on ? skin.ink(.ai) : Color.clear))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PixelHUDButtonStyle())
+                .accessibilityLabel(Text(item.title))
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(
+            SwiftUI.Rectangle()
+                .fill(skin.track.opacity(0.45)))
+        .overlay(
+            SwiftUI.Rectangle()
+                .stroke(skin.rule, lineWidth: 1))
+        // 分段按钮的理想宽度会把整列撑过面板内宽（实测 452 > 444），
+        // 右列数值因此被裁。夹到内宽，三段均分。
+        .frame(width: innerWidth)
+    }
+
+    /// Touch Bar 实时预览：按真实栏位宽度（三家 600pt）等比缩进面板宽度，
+    /// 保持与真机完全一致的构图；纯黑底还原 OLED 观感。
+    private var touchBarPreview: some View {
+        let providers = config.visibleProviders(.touchBar)
+            .compactMap { TouchBarProviderKind(configID: $0) }
+        let stripWidth = TouchBarStripView.stripWidth(for: providers.count)
+        // 面板内宽固定，比例可以直接算：三家 600pt 缩到 444pt（0.74 倍），
+        // 构图与真机一致，只是整体等比变小。
+        let scale = min(1, innerWidth / max(stripWidth, 1))
+        let height = TouchBarStripView.viewHeight * scale
+        return TouchBarPreview(feed: model.displayFeed,
+                               providers: providers,
+                               revision: publisher.version)
+            .frame(width: stripWidth, height: TouchBarStripView.viewHeight)
+            .scaleEffect(scale, anchor: .topLeading)
+            .frame(width: innerWidth, height: height, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.black))
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
+    private var rows: some View {
+        let ids = orderedIDs
+        return VStack(alignment: .leading, spacing: 2) {
+            ForEach(ids, id: \.self) { id in
+                row(id)
+            }
+        }
+    }
+
+    /// 已启用的按配置顺序在前，未启用的按目录顺序排在后面。
+    private var orderedIDs: [String] {
+        // 隐藏后又跳到底部会让用户以为按钮没生效，也可能让第二次点击落到
+        // 新位置。这里按稳定 order 排全部供应商，开关只会原地改变状态。
+        ProviderCatalog.all.map(\.id).sorted {
+            let left = config.entry($0, surface).order
+            let right = config.entry($1, surface).order
+            return left == right ? $0 < $1 : left < right
+        }
+    }
+
+    private func row(_ id: String) -> some View {
+        let entry = config.entry(id, surface)
+        let info = ProviderCatalog.info(id)
+        let state = providerDataState(id)
+        return HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(skin.text3)
+                .frame(width: 18, height: 30)
+                .contentShape(Rectangle())
+                .onDrag {
+                    dragging = id
+                    return NSItemProvider(object: id as NSString)
+                }
+                .help(L("Drag to reorder", "拖动排序"))
+            providerRowIcon(id: id, file: info?.logoFile, enabled: entry.enabled)
+            Text(providerRowTitle(id))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(entry.enabled ? skin.text : skin.text3)
+                .lineLimit(1)
+            if model.magpieConfigured.contains(id) {
+                Circle()
+                    .fill(skin.ink(.ai))
+                    .frame(width: 5, height: 5)
+                    .help(L("Configured in Magpie", "Magpie 已配置"))
+            }
+            if let state {
+                Text(state.title)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(state.color)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(state.color.opacity(0.10)))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if surface != .panel {
+                metricChips(id)
+            }
+            Button(action: {
+                config.setEnabled(id, surface, !entry.enabled)
+            }) {
+                HStack(spacing: 3) {
+                    Image(systemName: entry.enabled ? "eye" : "eye.slash")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(entry.enabled ? L("On", "显示") : L("Off", "隐藏"))
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundColor(entry.enabled ? skin.ink(.ai) : skin.text3)
+                .frame(width: 40, height: 24)
+                .background(SwiftUI.Rectangle().fill(
+                    entry.enabled ? skin.ink(.ai).opacity(0.13) : skin.track.opacity(0.38)))
+                .overlay(SwiftUI.Rectangle().stroke(
+                    entry.enabled ? skin.ink(.ai).opacity(0.30) : skin.rule,
+                    lineWidth: 0.7))
+                .contentShape(SwiftUI.Rectangle())
+            }
+            .buttonStyle(PixelHUDButtonStyle())
+            .help(entry.enabled ? L("Hide on this surface", "在该区域隐藏")
+                                : L("Show on this surface", "在该区域显示"))
+            .frame(width: 44, height: 28)
+            .contentShape(Rectangle())
+            .accessibilityLabel(Text(entry.enabled
+                ? L("Hide \(providerRowTitle(id)) on this surface", "在此区域隐藏\(providerRowTitle(id))")
+                : L("Show \(providerRowTitle(id)) on this surface", "在此区域显示\(providerRowTitle(id))")))
+        }
+        .frame(height: 30)
+        .opacity(entry.enabled ? 1 : 0.82)
+        .onDrop(of: [.text],
+                delegate: ProviderDropDelegate(target: id, surface: surface, dragging: $dragging))
+        // 行的理想宽度实测 452（>444 内宽），会把整列撑宽、右列数值被裁。
+        // 夹到内宽：固定宽度元素不变，标题与间距在剩余空间里压缩。
+        .frame(maxWidth: innerWidth, alignment: .leading)
+    }
+
+    private func providerRowTitle(_ id: String) -> String {
+        switch id {
+        case "qwen": return L("Qwen Token Plan", "千问 Token Plan")
+        case "qianfan": return L("Qianfan Token Plan", "千帆 Token Plan")
+        default: return ProviderCatalog.info(id)?.title ?? id
+        }
+    }
+
+    @ViewBuilder
+    private func providerRowIcon(id: String, file: String?, enabled: Bool) -> some View {
+        Group {
+            if let file, let image = model.icon(file) {
+                if id == "kimi" {
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .fill(Color(red: 0.055, green: 0.06, blue: 0.075))
+                        .overlay(
+                            Image(nsImage: image)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: 10.5, height: 10.5)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                        )
+                } else {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                }
+            } else {
+                Image(systemName: "questionmark.square.dashed")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(skin.text3)
+            }
+        }
+        .frame(width: 14, height: 14)
+        .opacity(enabled ? 1 : 0.72)
+        .accessibilityHidden(true)
+    }
+
+    /// 指标选择：小胶囊切换，选中的指标才会出现在该区域的文字/栏位里。
+    private func metricChips(_ id: String) -> some View {
+        let selected = config.metrics(id, surface)
+        let available = TouchBarProviderKind(configID: id)?.availableMetrics ?? []
+        return HStack(spacing: 3) {
+            ForEach(available, id: \.self) { metric in
+                let on = selected.contains(metric)
+                Button(action: {
+                    var next = selected
+                    if on {
+                        next.removeAll { $0 == metric }
+                    } else {
+                        next.append(metric)
+                    }
+                    config.setMetrics(id, surface, next)
+                }) {
+                    Text(metric.shortTitle)
+                        .font(.system(size: 10.5, weight: on ? .bold : .medium))
+                        .foregroundColor(on ? (skin.dark ? .black : .white) : skin.text2)
+                        .frame(minWidth: 34)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(SwiftUI.Rectangle().fill(on ? skin.ink(.ai) : skin.track.opacity(0.55)))
+                        .overlay(SwiftUI.Rectangle().stroke(on ? Color.clear : skin.rule, lineWidth: 0.7))
+                        .contentShape(SwiftUI.Rectangle())
+                }
+                .buttonStyle(PixelHUDButtonStyle())
+                .disabled(!entryEnabled(id))
+                .opacity(entryEnabled(id) ? 1 : 0.62)
+                .help(metric.title)
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+    }
+
+    private func entryEnabled(_ id: String) -> Bool {
+        config.entry(id, surface).enabled
+    }
+
+    /// 配置行直接标出旧数据/暂无数据；显示与隐藏由右侧有文字的胶囊表示。
+    private func providerDataState(_ id: String) -> (title: String, color: Color)? {
+        let stale: Bool
+        switch id {
+        case "codex": stale = model.snapshot.codexStale
+        case "kimi": stale = model.snapshot.kimiQuotaStale
+        case "qwen": stale = model.snapshot.qwenPlanStale
+        case "qianfan": stale = model.snapshot.qianfanQuotaStale
+        case "deepseek": stale = model.snapshot.deepSeekStale
+        case "magpie": stale = model.snapshot.magpieError != nil
+        default: stale = false
+        }
+        if stale {
+            return (L("Stale", "旧数据"), skin.dark ? Color.yellow.opacity(0.92)
+                                                    : Color.orange.opacity(0.95))
+        }
+        let empty: Bool
+        switch id {
+        case "codex":
+            empty = model.snapshot.codexRows.isEmpty && model.snapshot.codexMessage != nil
+        case "kimi":
+            empty = model.snapshot.kimiQuotaRows.isEmpty
+                && model.snapshot.magpieKimiToday == nil
+        case "qwen":
+            empty = model.snapshot.qwenPlan == nil
+                && model.snapshot.magpieQwenToday == nil
+        case "qianfan":
+            empty = model.snapshot.qianfanQuotaRows.isEmpty
+                && model.snapshot.magpieQianfanToday == nil
+        case "deepseek":
+            empty = model.snapshot.balanceText == nil
+                && model.snapshot.deepSeekTodayTokens == nil
+        case "magpie":
+            empty = model.displayFeed.magpie.todayTokens == nil
+        default:
+            empty = true
+        }
+        return empty ? (L("No data", "暂无数据"), skin.text3) : nil
+    }
+}
+
+/// 拖拽排序：进入目标行就交换顺序，松手即落定（与 macOS 列表拖拽手感一致）。
+private struct ProviderDropDelegate: DropDelegate {
+    let target: String
+    let surface: DisplaySurface
+    @Binding var dragging: String?
+
+    func dropEntered(info: DropInfo) {
+        guard let dragging, dragging != target else { return }
+        let ids = DisplayConfig.shared.visibleProviders(surface)
+        guard ids.contains(dragging), let to = ids.firstIndex(of: target) else { return }
+        DisplayConfig.shared.move(dragging, surface, to: to)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        return true
+    }
+}
+
+/// 面板里的 Touch Bar 实时预览：与真机栏位同一套视图、同一份读数。
+struct TouchBarPreview: NSViewRepresentable {
+    let feed: StripFeed
+    let providers: [TouchBarProviderKind]
+    /// SwiftUI may consider equivalent value inputs unchanged. The revision
+    /// makes an otherwise identical provider list re-apply metric visibility.
+    let revision: Int
+
+    func makeNSView(context: Context) -> TouchBarStripView {
+        let view = TouchBarStripView(providers: providers, style: TouchBarTheme.current)
+        view.update(feed)
+        return view
+    }
+
+    func updateNSView(_ view: TouchBarStripView, context: Context) {
+        _ = revision
+        if view.style != TouchBarTheme.current {
+            view.style = TouchBarTheme.current
+        }
+        if view.providers != providers {
+            view.setProviders(providers, animated: false)
+        }
+        for provider in providers {
+            let metrics = DisplayConfig.shared.metrics(provider.configID, .touchBar)
+            view.setVisibleMetrics(provider, Set(metrics))
+        }
+        view.update(feed)
+        view.invalidateIntrinsicContentSize()
     }
 }

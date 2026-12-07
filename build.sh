@@ -1,17 +1,17 @@
 #!/bin/bash
-# Build QuotaStrip.app as a universal binary (x86_64 + arm64).
+# Build Quoton.app as a universal binary (x86_64 + arm64).
 # Covers both Intel Touch Bar Macs and the Apple Silicon 13" MacBook Pro (M1 2020 / M2 2022),
 # which also have a Touch Bar.
 #
-#   ./build.sh            # build into /tmp/QuotaStrip.app
+#   ./build.sh            # build into /tmp/Quoton.app
 #   ./build.sh --run      # build, then (re)launch the app
 set -e
 cd "$(dirname "$0")"
 
-APP=/tmp/QuotaStrip.app
+APP=/tmp/Quoton.app
 CONTENTS="$APP/Contents"
 # Refuse to delete an unexpected target or follow a substituted bundle symlink.
-[ "$APP" = /tmp/QuotaStrip.app ] && [ ! -L "$APP" ] || exit 1
+[ "$APP" = /tmp/Quoton.app ] && [ ! -L "$APP" ] || exit 1
 printf 'Replacing build bundle: %s\n' "$APP"
 rm -rf "${APP:?}"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
@@ -19,7 +19,9 @@ mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp Sources/Info.plist "$CONTENTS/Info.plist"
 cp Resources/deepseek-logo.png Resources/deepseek-logo-peak.png \
    Resources/deepseek-holidays-2026.json Resources/deepseek-holidays-2027.json \
-   Resources/magpie-logo.png "$CONTENTS/Resources/"
+   Resources/magpie-logo.png Resources/kimi-logo.png Resources/kimi-logo-mark.png \
+   Resources/qwen-logo.png Resources/qianfan-logo.png \
+   "$CONTENTS/Resources/"
 cp Resources/quota.py Resources/codex-logo.png \
    Resources/codex_notify.sh Resources/AppIcon.icns "$CONTENTS/Resources/"
 chmod +x "$CONTENTS/Resources/codex_notify.sh"
@@ -38,9 +40,11 @@ fi
 
 SLICES=()
 for arch in x86_64 arm64; do
-    out="/tmp/quotastrip-$arch"
+    out="/tmp/quoton-$arch"
     echo "compiling $arch ..."
-    "$SWIFTC" -O -swift-version 5 -target "$arch-apple-macosx11.0" \
+    "$SWIFTC" -O -swift-version 5 -D QS_DASHBOARD -D QS_COCKPIT \
+        -D QS_HORIZON_DEFAULT \
+        -target "$arch-apple-macosx11.0" \
         -sdk "$SDK" \
         Sources/*.swift -o "$out" \
         -framework AppKit -framework ServiceManagement -framework Security \

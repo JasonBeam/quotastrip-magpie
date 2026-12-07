@@ -1,4 +1,4 @@
-// QuotaStrip — show Codex quota on the MacBook Pro Touch Bar.
+// Quoton — show AI usage on the MacBook Pro Touch Bar.
 // Lives in the Touch Bar via the DFR private API (same mechanism as MTMR / Pock);
 // data comes from quota.py (bundled in Resources). System Control Strip is kept on the right.
 import AppKit
@@ -84,7 +84,7 @@ struct QuotaService: Decodable {
 }
 
 final class QuotaFetcher {
-    // quota.py is bundled inside the app, so QuotaStrip.app runs from anywhere.
+    // quota.py is bundled inside the app, so Quoton.app runs from anywhere.
     private let scriptPath = Bundle.main.path(forResource: "quota", ofType: "py")
     private let appServer = CodexAppServerQuotaProvider()
     private let cacheLock = NSLock()
@@ -205,7 +205,7 @@ final class QuotaView: NSView {
     // Tap: clear the attention flag, then bring the matching desktop app to the front.
     // Note: NSRunningApplication.activate() is refused for background apps on macOS 14+,
     // so we use NSWorkspace.openApplication (= `open -a`), which also fronts a running app.
-    @objc private func tapped() {
+    func activate() {
         try? FileManager.default.createDirectory(atPath: Paths.cacheDir, withIntermediateDirectories: true)
         try? FileManager.default.removeItem(atPath: Paths.cacheDir + flagName)
         // Drop an "acknowledged" marker so the log heuristic won't re-alert for this same wait.
@@ -230,6 +230,10 @@ final class QuotaView: NSView {
                 NSWorkspace.shared.open(u)
             }
         }
+    }
+
+    @objc private func tapped() {
+        activate()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -399,9 +403,13 @@ extension NSTouchBarItem.Identifier {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let fetcher = QuotaFetcher()
-    /// Codex + Magpie 实时模块（必选）+ DeepSeek（可选）合成一个 item，把系统 8pt 间距收到 3pt。
-    private lazy var pairView = TouchBarPairView(codex: codexView, deepSeek: deepSeekPercentView, magpie: magpieView)
-    private var pairWidthConstraint: NSLayoutConstraint?
+    /// Touch Bar 栏位由 DisplayConfig 决定（默认仍是 Codex/Kimi/Magpie 三家）；
+    /// 集中在一个 item 内，避免系统在栏位之间插入 8pt 空隙。
+    private var stripView: TouchBarStripView?
+    private var stripWidthConstraint: NSLayoutConstraint?
+    private var stripClockTimer: Timer?
+    /// 最近一次刷新装配好的读数：Touch Bar 与菜单栏共用同一份，绝不各算一遍。
+    private var currentFeed = StripFeed()
 
     private let codexView = QuotaView(iconFile: "codex-logo", bundleID: "com.openai.codex",
                                       appName: "Codex.app", flagName: "codex_attention",
@@ -419,9 +427,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     private var magpieActivity = MagpieProvider.Activity()
     private let dshBalanceProvider = DSHBalanceProvider()
     private let apiBalanceProvider = DeepSeekBalanceProvider()
+    /// 千问 Token Plan：用户主动粘贴的官网 Cookie 为主；Magpie 本机额度兜底。
+    private let qwenWebCookieProvider = QwenWebCookieProvider()
     /// Magpie 本机管理层：额度管理视图优先源；每个 provider 独立兜底。
     private let magpieProvider = MagpieProvider()
     private var magpieSnapshot = MagpieProvider.Snapshot()
+    private var qwenWebPlanSnapshot: QwenPlan?
+    private var qwenWebPlanStale = true
+    private var qwenWebMessage: String?
+    /// 官网 Cookie 与 Magpie qwen 的口径差异提示（>1pp 时显示，不自动切源）。
+    private var qwenCrossCheckNote: String?
     private var deepSeekSnapshot = DeepSeekSnapshot()
     /// Reason the last tap could not front/launch DeepSeek Harness; surfaced in the menu.
     private var deepSeekActivationMessage: String?
@@ -431,6 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     private var settingsDialogOpen = false
     private var deepSeekMenu: NSMenu!
     private var magpieMenu: NSMenu!
+    private var qwenMenu: NSMenu!
     // MARK: Menu-bar panel (shares the same data layer as the Touch Bar)
     private let panelModel = UsagePanelModel()
     private var panelController: UsagePanelController!
@@ -529,6 +545,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     /// 用量/余额就会看起来「冻住」。持有一个 user-initiated activity 保住刷新节奏。
     private var napActivity: NSObjectProtocol?
     private var isPresented = false
+    private var lastMenuBarTitle = ""
+    private var lastMenuBarAttention = false
+    private var lastMenuBarToolTip: String?
     private let codexBundleIdentifier = "com.openai.codex"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -553,8 +572,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             guard let self else { return }
             self.refreshForced()
             self.refreshCodexUsage(force: true)
+            self.refreshQwenPlan(force: true)
         }
         panelModel.onSettings = { [weak self] in self?.showStatusMenu() }
+        panelModel.onConfigureQwenCookie = { [weak self] in self?.configureQwenCookie() }
+        panelModel.onClearQwenCookie = { [weak self] in self?.clearQwenCookie() }
+        panelModel.onOpenQwenUsage = { [weak self] in self?.openQwenUsage() }
         panelModel.onOpenCodex = { [weak self] in self?.openCodex() }
         panelModel.onOpenDeepSeek = { [weak self] in self?.activateDeepSeekHarness() }
         panelModel.onOpenCredits = { [weak self] in
@@ -568,7 +591,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             self?.revealSession(id)
         }
         panelModel.onClearSession = { [weak self] in self?.setSessionSelection(nil) }
+#if QS_COCKPIT
+        panelModel.onOpenMagpie = { [weak self] in self?.openMagpie() }
+        panelModel.onExportReport = { [weak self] in self?.exportUsageReport() }
+#endif
         panelController = UsagePanelController(model: panelModel)
+        panelModel.onLayoutChange = { [weak self] in
+            self?.panelController.displayContentDidChange()
+        }
         codexView.onTap = { [weak self] in self?.syncStatusAttention() }
         deepSeekView.onTap = { [weak self] in
             guard let self else { return }
@@ -577,6 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         }
         magpieView.onTap = { [weak self] in
             guard let self else { return }
+            self.refreshQwenPlan(force: true)
             self.refreshMagpie(force: true)
             self.refreshMagpieActivity(force: true)
         }
@@ -585,7 +616,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             self.refreshDeepSeek(force: true)
             self.activateDeepSeekHarness()
         }
-        pairView.showsDeepSeek = showsDeepSeekTB
+        // 显示配置一改，Touch Bar 栏位与状态栏文字立刻重建，无需重启。
+        DisplayConfig.shared.onChange = { [weak self] in
+            self?.rebuildTouchBarStrip()
+            self?.updateMenuBarTitle()
+            self?.panelController.displayContentDidChange()
+        }
+        rebuildTouchBarStrip()
 
         bar = NSTouchBar()
         bar.delegate = self
@@ -597,11 +634,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         DeepSeekHolidayStore.shared.refreshIfNeeded()
         napActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep],
-            reason: "QuotaStrip keeps quota/balance refresh on its 20s cadence")
+            reason: "Quoton keeps quota/balance refresh on its 20s cadence")
         refresh()
         quotaTimer = Timer(timeInterval: 20, target: self,
                            selector: #selector(refresh), userInfo: nil, repeats: true)
         RunLoop.main.add(quotaTimer!, forMode: .common)
+        stripClockTimer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            self?.stripView?.refreshCountdowns()
+        }
+        RunLoop.main.add(stripClockTimer!, forMode: .common)
 
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(handleWake),
@@ -617,6 +658,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         if ProcessInfo.processInfo.environment["QS_SHOW_PANEL"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.showPanel() }
         }
+        // Test-only launch path: opens the secure Cookie field without changing
+        // the shipping app's normal startup behavior.
+        if ProcessInfo.processInfo.environment["QS_PROMPT_QWEN_COOKIE"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.configureQwenCookie()
+            }
+        }
     }
 
     // MARK: Menu bar
@@ -627,6 +675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = AppDelegate.gaugeIcon()
+        statusItem.button?.imagePosition = .imageOnly
         let menu = NSMenu()
         menu.delegate = self   // refresh dynamic item states each time the menu opens
         menu.addItem(NSMenuItem(title: L("Refresh now", "立即刷新"), action: #selector(refreshForced), keyEquivalent: "r"))
@@ -644,16 +693,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         menu.addItem(deepSeekItem)
         showDeepSeekTBItem = NSMenuItem(title: L("Show DeepSeek on Touch Bar", "Touch Bar 显示 DeepSeek"),
                                         action: #selector(toggleShowDeepSeekTB), keyEquivalent: "")
+        // The shipping Touch Bar now has three fixed provider lanes.
+        showDeepSeekTBItem.isHidden = true
         menu.addItem(showDeepSeekTBItem)
         let magpieItem = NSMenuItem(title: L("Magpie", "Magpie 管理"), action: nil, keyEquivalent: "")
         magpieMenu = NSMenu(title: "Magpie")
         magpieMenu.delegate = self
         magpieItem.submenu = magpieMenu
         menu.addItem(magpieItem)
+        let qwenItem = NSMenuItem(title: L("Qwen Token Plan", "千问 Token Plan"),
+                                  action: nil, keyEquivalent: "")
+        qwenMenu = NSMenu(title: "Qwen Token Plan")
+        qwenMenu.delegate = self
+        qwenItem.submenu = qwenMenu
+        menu.addItem(qwenItem)
         loginItem = NSMenuItem(title: L("Start at login", "开机自启"), action: #selector(toggleLogin), keyEquivalent: "")
         menu.addItem(loginItem)
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: L("Quit QuotaStrip", "退出 QuotaStrip"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: L("Quit Quoton", "退出 Quoton"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         // Do not depend on an inactive agent app's responder chain for validation.
         for item in menu.items where item.action != nil {
             item.target = item.action == #selector(NSApplication.terminate(_:)) ? NSApp : self
@@ -694,7 +751,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     private func showPanel() {
         guard let button = statusItem.button else { return }
-        if ProcessInfo.processInfo.environment["QS_SHOW_PANEL"] == "1" {
+        if ProcessInfo.processInfo.environment["QS_SHOW_PANEL"] == "1",
+           ProcessInfo.processInfo.environment["QS_PANEL_PIN"] != "0" {
             panelController.pinForCapture()
         }
         syncPanel()
@@ -719,6 +777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     /// 连接/刷新当前对话。关闭跟随时只把状态归零，不发任何请求。
     private func refreshSession(force: Bool) {
+        guard !refreshDisabled else { return }
         guard followSession else {
             sessionStatus = .off
             sessionChoices = []
@@ -764,9 +823,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     private func refreshCodexUsage(force: Bool) {
+        guard !refreshDisabled else { return }
         codexUsageProvider.refresh(force: force) { [weak self] snapshot in
             guard let self else { return }
             self.codexUsageSnapshot = snapshot
+            self.syncPanel()
+        }
+    }
+
+    /// 官网 Cookie 是主机读取路径；Magpie 作为本机只读兜底。
+    /// 两条路径都有缓存、并发合并和旧值降级，面板/Touch Bar 共用结果。
+    private func refreshQwenPlan(force: Bool) {
+        guard qwenWebCookieProvider.configured else {
+            qwenWebPlanSnapshot = nil
+            qwenWebPlanStale = true
+            qwenWebMessage = nil
+            updateQwenTouchBar()
+            syncPanel()
+            return
+        }
+        qwenWebCookieProvider.fetch(force: force) { [weak self] plan, message, stale in
+            guard let self else { return }
+            self.qwenWebPlanSnapshot = plan
+            self.qwenWebPlanStale = stale
+            self.qwenWebMessage = message
+            self.updateQwenTouchBar()
             self.syncPanel()
         }
     }
@@ -792,31 +873,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         }
     }
 
-    /// 千问额度和实时数据统一读取本机 Magpie 快照。
+    /// Touch Bar Magpie 模块：官网 Cookie 主源，Magpie 本机额度兜底；
+    /// 同时做 >1pp 口径交叉核对（只提示，不切源）。
     private func updateQwenTouchBar() {
+        qwenCrossCheckNote = nil
+        let cookiePercent = qwenWebPlanSnapshot?.monthlyWindow?.remainingPercent
+        let preferredPercent = !qwenWebPlanStale ? cookiePercent : nil
+        let magpiePercent = QwenQuotaResolver.magpiePercent(from: magpieSnapshot.quota("qwen"))
+        if let preferred = preferredPercent, let magpie = magpiePercent,
+           abs(preferred - magpie) > 1 {
+            qwenCrossCheckNote = L(
+                "Qwen sources differ (>1pp): Magpie \(Int(magpie.rounded()))% vs official \(Int(preferred.rounded()))%.",
+                "千问口径差异（>1pp）：Magpie \(Int(magpie.rounded()))% vs 官网 \(Int(preferred.rounded()))%。"
+            )
+        }
         updateMagpieLiveView()
     }
 
-    private var magpieQwenPlan: QwenPlan? {
-        guard let quota = magpieSnapshot.quota("qwen"), quota.isUsable,
-              let window = quota.windows.first,
-              let raw = window.remaining ?? window.used.map({ 100 - $0 }), raw.isFinite else { return nil }
-        let remaining = min(100, max(0, raw))
-        let monthly = QwenPlanWindow(key: "monthly", label: window.name,
-                                     limit: nil, usedPercent: 100 - remaining,
-                                     resetAt: window.resetsAt, unit: "Credits")
-        return QwenPlan(plan: quota.plan.isEmpty ? "Token Plan" : quota.plan,
-                        status: "", source: "magpie", note: "",
-                        observedAt: quota.readAt, maxAge: 300, windows: [monthly])
-    }
-
-    /// 汇总 TokenPlan 剩余% 与 Magpie 实时对话数据，喂给 Touch Bar 第二模块。
+    /// 一份刷新装配所有区域：Qwen 保留 TokenPlan，Magpie 只承载全局今日用量。
     private func updateMagpieLiveView() {
         var value = MagpieLiveTouchBarView.Data()
-        if let plan = magpieQwenPlan, let month = plan.monthlyWindow {
-            value.remainingPercent = month.remainingPercent
-            value.stale = magpieSnapshot.stale || plan.isStale()
-        }
+        let quotaChoice = QwenQuotaResolver.choose(
+            magpie: magpieSnapshot.quota("qwen"),
+            magpieStale: magpieSnapshot.stale,
+            cookie: qwenWebPlanSnapshot,
+            cookieStale: qwenWebPlanStale
+        )
+        // 一份读数喂所有区域：Touch Bar 各栏位与状态栏文字都从这里取，绝不各算一遍。
+        var feed = currentFeed
+        value.remainingPercent = quotaChoice.percent
+        value.stale = quotaChoice.stale
         // 今日 token 主源 = Magpie 合并口径（网关实时 + DSH 日志导入，与 Magpie App 一致，
         // Magpie 侧已按 response_id 去重）；Magpie 不可用才回退 DSH 本地读数，两边绝不叠加。
         value.todayTokens = magpieActivity.todayTotal ?? deepSeekSnapshot.todayAllTokens
@@ -825,10 +911,194 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         value.sessionCacheHit = magpieActivity.sessionCacheHit
         value.tokensPerSecond = magpieActivity.tokensPerSecond
         value.requestAt = magpieActivity.requestAt
-        value.stale = value.stale || magpieActivity.stale || deepSeekSnapshot.stale
+        value.stale = MagpieProvider.touchBarStale(
+            quotaStale: value.stale,
+            activity: magpieActivity,
+            fallbackStale: deepSeekSnapshot.stale
+        )
         magpieView.data = value
+        feed.magpie = value
+        feed.kimi = magpieSnapshot.quota("kimi")
+        feed.kimiTodayTokens = magpieActivity.kimiToday?.tokens
+        feed.qwen = quotaChoice
+        feed.qwenTodayTokens = magpieActivity.qwenToday?.tokens
+        feed.qianfan = magpieSnapshot.quota("qianfan")
+        feed.qianfanTodayTokens = magpieActivity.qianfanToday?.tokens
+        // DeepSeek 是余额计费：显示货币额本身，不把它换算成没有分母意义的百分比。
+        let deepSeekQuota = magpieSnapshot.quota("deepseek")
+        feed.deepSeekBalance = deepSeekQuota?.balance
+        feed.deepSeekTodayTokens = magpieActivity.deepSeekToday?.tokens
+        feed.deepSeekStale = magpieSnapshot.stale || magpieActivity.stale || deepSeekQuota?.error != nil
+        feed.magpieStale = magpieSnapshot.stale
+        feed.codex = Self.codexLane(codexView.service)
+        currentFeed = feed
+        applyFeed()
     }
 
+    /// QuotaService → 视图层读数。Touch Bar、状态栏与面板预览共用这一份装配，
+    /// 视图层不再认识 QuotaService，口径只在这里定义一次。
+    static func codexLane(_ service: QuotaService?) -> CodexLaneData? {
+        guard let service else { return nil }
+        return CodexLaneData(
+            fiveHour: service.five?.pct,
+            week: service.week?.pct,
+            fiveHourReset: TouchBarTrioView.resetDate(service.five?.reset),
+            weekReset: TouchBarTrioView.resetDate(service.week?.reset),
+            stale: service.stale == true,
+            unavailable: !service.ok,
+            attention: service.attention == true
+        )
+    }
+
+    // MARK: Display surfaces
+
+    /// 按配置重建 Touch Bar 栏位。栏位清单没变时只刷新数据，避免整条栏位闪一下。
+    private func rebuildTouchBarStrip() {
+        let ids = DisplayConfig.shared.visibleProviders(.touchBar)
+        let kinds = ids.compactMap { TouchBarProviderKind(configID: $0) }
+        if let stripView {
+            // 主题切换（面板胶囊/defaults）无需重建栏位：换画法即可，数据与专注状态保留。
+            if stripView.style != TouchBarTheme.current {
+                stripView.style = TouchBarTheme.current
+            }
+            let existing = stripView.providers
+            guard existing != kinds else {
+                // 顺序或指标可能变了：重画即可，栏位本身没变。
+                stripView.refreshMetricVisibility()
+                stripView.update(currentFeed)
+                return
+            }
+            stripView.setProviders(kinds, animated: false)
+            stripView.refreshMetricVisibility()
+            syncStripWidth()
+            stripView.update(currentFeed)
+            return
+        }
+        let strip = TouchBarStripView(providers: kinds, style: TouchBarTheme.current)
+        strip.onTapProvider = { [weak self] provider in
+            guard let self else { return }
+            switch provider {
+            case .codex:
+                self.codexView.activate()
+            case .kimi:
+                self.refreshMagpie(force: true)
+            case .magpie, .qwen:
+                self.refreshQwenPlan(force: true)
+                self.refreshMagpie(force: true)
+                self.refreshMagpieActivity(force: true)
+            case .qianfan:
+                self.refreshMagpie(force: true)
+                self.refreshMagpieActivity(force: true)
+            case .deepseek:
+                self.refreshDeepSeek(force: true)
+                self.activateDeepSeekHarness()
+            }
+        }
+        stripView = strip
+        stripWidthConstraint = nil
+        strip.refreshMetricVisibility()
+        strip.update(currentFeed)
+        if isPresented { reShowTouchBar() }
+    }
+
+    /// item 宽度跟随栏位数变化：三家时与线上完全一致的 600pt。
+    private func syncStripWidth() {
+        guard let stripView else { return }
+        let width = stripView.preferredWidth
+        if let constraint = stripWidthConstraint {
+            constraint.constant = width
+        }
+    }
+
+    /// 把当前读数同时喂给 Touch Bar 与状态栏文字，两个区域永远同源。
+    private func applyFeed() {
+        stripView?.update(currentFeed)
+        updateMenuBarTitle()
+        // 显示配置改变时，面板预览也立刻拿到同一份数据；否则已打开的面板
+        // 会沿用刷新前的栏位内容，看起来像点击没有生效。
+        panelModel.displayFeed = currentFeed
+        panelModel.magpieConfigured = DisplayConfig.shared.magpieConfiguredIDs(magpieSnapshot)
+    }
+
+    /// 状态栏文字：只写用户勾选的供应商与指标；一个都没勾时保持线上纯图标外观。
+    private func updateMenuBarTitle() {
+        guard let button = statusItem.button else { return }
+        let ids = DisplayConfig.shared.visibleProviders(.menuBar)
+        let text = ids.compactMap { Self.menuBarText(providerID: $0, feed: currentFeed) }
+            .joined(separator: "  ")
+        let attention = currentFeed.codex?.attention == true
+        let toolTip = ids.isEmpty ? nil : ids.compactMap { id in
+            Self.menuBarText(providerID: id, feed: currentFeed, includeName: true)
+        }.joined(separator: "\n")
+        // An empty attributed title is not a harmless assignment: NSStatusItem
+        // reacts by rebuilding its scene view, and doing that during AppKit's
+        // first status-item layout can re-enter -layoutSubtreeIfNeeded.
+        if text.isEmpty && !attention {
+            guard !lastMenuBarTitle.isEmpty || lastMenuBarAttention || lastMenuBarToolTip != nil else { return }
+        }
+        if text == lastMenuBarTitle && attention == lastMenuBarAttention
+            && toolTip == lastMenuBarToolTip {
+            return
+        }
+        let baseAttributes: [NSAttributedString.Key: Any] = [
+            .foregroundColor: NSColor.labelColor,
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        ]
+        let title = NSMutableAttributedString(string: text, attributes: baseAttributes)
+        if attention {
+            // 提醒角标保持线上原样：红色加粗 " !"，跟在所选文本后面。
+            if !text.isEmpty { title.append(NSAttributedString(string: " ", attributes: baseAttributes)) }
+            title.append(NSAttributedString(
+                string: "!",
+                attributes: [.foregroundColor: NSColor.systemRed,
+                             .font: NSFont.boldSystemFont(ofSize: 14)]))
+        }
+        button.attributedTitle = title
+        button.imagePosition = title.length == 0 ? .imageOnly : .imageLeft
+        button.toolTip = toolTip
+        lastMenuBarTitle = text
+        lastMenuBarAttention = attention
+        lastMenuBarToolTip = toolTip
+    }
+
+    /// 状态栏文本写法：与 Touch Bar 同一口径（百分比、货币额、万/亿 token）。
+    static func menuBarText(providerID: String, feed: StripFeed,
+                            includeName: Bool = false) -> String? {
+        guard let kind = TouchBarProviderKind(configID: providerID) else { return nil }
+        let data = feed.data(for: kind)
+        let metrics = DisplayConfig.shared.metrics(providerID, .menuBar)
+        var parts: [String] = []
+        for metric in metrics {
+            switch metric {
+            case .windowRemaining:
+                if kind.isPlanShape {
+                    if let display = data.planDisplay {
+                        parts.append(display)
+                    } else if let percent = data.tokenPlan {
+                        parts.append(String(format: "%.0f%%", percent))
+                    }
+                } else {
+                    if let five = data.fiveHour { parts.append("5h \(String(format: "%.0f%%", five))") }
+                    if let week = data.week { parts.append("7d \(String(format: "%.0f%%", week))") }
+                }
+            case .balance:
+                if let display = data.planDisplay { parts.append(display) }
+            case .todayTokens:
+                if let tokens = data.todayTokens {
+                    parts.append(compactTokens(tokens))
+                }
+            case .resetCountdown:
+                let reset = data.fiveHourReset ?? data.weekReset
+                // 倒计时写法与 Touch Bar 栏位同一个函数，两处永远显示一样的剩余时长。
+                let text = TouchBarProviderCell.resetText(reset).0
+                if text != "—" { parts.append(text) }
+            }
+        }
+        guard !parts.isEmpty else { return nil }
+        if !includeName { return parts.joined(separator: " ") }
+        let caption = ProviderCatalog.info(providerID)?.title ?? providerID
+        return caption + " " + parts.joined(separator: " ")
+    }
     func menuNeedsUpdate(_ menu: NSMenu) {
         loginItem.state = loginEnabled ? .on : .off
         if menu === statusMenu {
@@ -866,6 +1136,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
                         menu.addItem(NSMenuItem(title: L("Credits: ", "Credits 余额：") + balance, action: nil, keyEquivalent: ""))
                     }
                 }
+                if let note = qwenCrossCheckNote {
+                    menu.addItem(NSMenuItem(title: note, action: nil, keyEquivalent: ""))
+                }
             }
             menu.addItem(.separator())
             let open = NSMenuItem(title: L("Open Magpie", "打开 Magpie"), action: #selector(openMagpie), keyEquivalent: "")
@@ -874,6 +1147,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             let refresh = NSMenuItem(title: L("Refresh Magpie", "刷新 Magpie"), action: #selector(refreshMagpieForced), keyEquivalent: "")
             refresh.target = self
             menu.addItem(refresh)
+            return
+        }
+        if menu === qwenMenu {
+            menu.removeAllItems()
+            let configured = qwenWebCookieProvider.configured
+            let state = NSMenuItem(
+                title: configured
+                    ? L("Official Cookie connected", "官网 Cookie 已连接")
+                    : L("Official Cookie not connected", "官网 Cookie 未连接"),
+                action: nil,
+                keyEquivalent: ""
+            )
+            menu.addItem(state)
+            if let plan = qwenWebPlanSnapshot {
+                let window = plan.monthlyWindow
+                let percentage = window.map {
+                    String(format: "%.1f%%", $0.remainingPercent)
+                } ?? "—"
+                var detail = L("Remaining ", "剩余 ") + percentage
+                if qwenWebPlanStale { detail += L(" · cached", " · 旧数据") }
+                menu.addItem(NSMenuItem(title: detail, action: nil, keyEquivalent: ""))
+                if let window,
+                   let used = window.usedCredits,
+                   let limit = window.limit {
+                    let line = L("Credits used: ~", "已用 Credits：约 ")
+                        + GlanceFormat.grouped(Int64(used.rounded()))
+                        + " / " + GlanceFormat.grouped(Int64(limit.rounded()))
+                    menu.addItem(NSMenuItem(title: line, action: nil, keyEquivalent: ""))
+                }
+            }
+            if let message = qwenWebMessage {
+                menu.addItem(NSMenuItem(title: message, action: nil, keyEquivalent: ""))
+            }
+            menu.addItem(.separator())
+            let configure = NSMenuItem(
+                title: configured
+                    ? L("Replace Cookie…", "更换 Cookie…")
+                    : L("Connect official Cookie…", "连接官网 Cookie…"),
+                action: #selector(configureQwenCookie),
+                keyEquivalent: ""
+            )
+            configure.target = self
+            menu.addItem(configure)
+            let refresh = NSMenuItem(title: L("Refresh Qwen quota", "刷新千问额度"),
+                                     action: #selector(refreshQwenForced), keyEquivalent: "")
+            refresh.target = self
+            menu.addItem(refresh)
+            let open = NSMenuItem(title: L("Open Token Plan usage page", "打开 Token Plan 用量页"),
+                                  action: #selector(openQwenUsage), keyEquivalent: "")
+            open.target = self
+            menu.addItem(open)
+            if configured {
+                menu.addItem(.separator())
+                let clear = NSMenuItem(title: L("Disconnect and clear Cookie…", "断开并清除 Cookie…"),
+                                       action: #selector(clearQwenCookie), keyEquivalent: "")
+                clear.target = self
+                menu.addItem(clear)
+            }
             return
         }
         guard menu === deepSeekMenu else { return }
@@ -960,6 +1291,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         }
     }
 
+#if QS_COCKPIT
+    private func exportUsageReport() {
+        let presentation = DashboardPresentation.build(panelModel.snapshot)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmm"
+        let panel = NSSavePanel()
+        panel.title = L("Export usage report", "导出用量报告")
+        panel.nameFieldStringValue = "Quoton-Usage-\(formatter.string(from: Date())).txt"
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            let text = UsageCockpitReport.plainText(
+                presentation,
+                generatedAt: Date()
+            )
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                NSSound.beep()
+            }
+        }
+    }
+#endif
+
     @objc private func refreshMagpieForced() {
         refreshMagpie(force: true)
     }
@@ -968,10 +1325,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     @objc private func toggleShowDeepSeekTB() {
         let enabled = !showsDeepSeekTB
         UserDefaults.standard.set(enabled, forKey: Self.showDeepSeekTBKey)
-        pairView.showsDeepSeek = enabled
-        pairWidthConstraint?.constant = pairView.currentWidth
-        pairView.needsLayout = true
-        pairView.layoutSubtreeIfNeeded()
         updateDeepSeekPercentView()
         if isPresented { reShowTouchBar() }
     }
@@ -1050,7 +1403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         DeepSeekHarnessApp.activate { [weak self] reason in
             guard let self else { return }
             if let reason {
-                NSLog("QuotaStrip: %@", reason)
+                NSLog("Quoton: %@", reason)
                 self.deepSeekActivationMessage = reason
             } else {
                 self.deepSeekActivationMessage = nil
@@ -1066,7 +1419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         DSHOpenSession.request(sessionId: id) { [weak self] reason in
             guard let self else { return }
             if let reason {
-                NSLog("QuotaStrip: reveal session failed: %@", reason)
+                NSLog("Quoton: reveal session failed: %@", reason)
                 self.revealSessionMessage = reason
             } else {
                 self.revealSessionMessage = nil
@@ -1102,6 +1455,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             body()
         }
     }
+
+    /// The user pastes the official Console Cookie once. Quoton never reads
+    /// Safari's Cookie database and never puts the pasted value in logs or defaults.
+    @objc private func configureQwenCookie() {
+        showDeepSeekSettings { [weak self] in
+            guard let self else { return }
+            let alert = NSAlert()
+            alert.messageText = self.qwenWebCookieProvider.configured
+                ? L("Replace Qwen console Cookie", "更换千问官网 Cookie")
+                : L("Connect Qwen Token Plan", "连接千问 Token Plan")
+            alert.informativeText = L(
+                "Use Safari's Web Inspector: Network → any platform.qianwenai.com request → Headers → Cookie. Paste the full Cookie header here. It is stored only in macOS Keychain and sent only to Qwen's console hosts for read-only quota checks.",
+                "打开 Safari 网页检查器：网络 → 任一 platform.qianwenai.com 请求 → 标头 → Cookie。把完整 Cookie 请求头粘贴到这里。它只会保存到 macOS 钥匙串，并仅发送给千问控制台域名执行只读额度查询。"
+            )
+            alert.addButton(withTitle: L("Save and verify", "保存并验证"))
+            alert.addButton(withTitle: L("Cancel", "取消"))
+            let box = NSView(frame: NSRect(x: 0, y: 0, width: 610, height: 28))
+            let field = DeepSeekSettingsField(frame: NSRect(x: 0, y: 0, width: 520, height: 26))
+            field.placeholderString = "Cookie: ..."
+            let paste = NSButton(title: L("Paste", "粘贴"),
+                                 target: field,
+                                 action: #selector(DeepSeekSettingsField.pasteValue(_:)))
+            paste.frame = NSRect(x: 526, y: 0, width: 84, height: 28)
+            box.addSubview(field)
+            box.addSubview(paste)
+            alert.accessoryView = box
+            alert.window.initialFirstResponder = field
+            defer { field.stringValue = "" }
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            alert.window.makeFirstResponder(nil)
+            do {
+                try self.qwenWebCookieProvider.saveCookie(field.stringValue)
+                self.qwenWebMessage = nil
+                self.qwenWebPlanStale = true
+                self.refreshQwenPlan(force: true)
+                self.refreshMagpie(force: true)
+                self.syncPanel()
+            } catch {
+                self.deepSeekError(error.localizedDescription)
+            }
+        }
+    }
+
+    @objc private func clearQwenCookie() {
+        showDeepSeekSettings { [weak self] in
+            guard let self else { return }
+            let alert = NSAlert()
+            alert.messageText = L("Disconnect Qwen console Cookie?", "断开千问官网 Cookie？")
+            alert.informativeText = L(
+                "This removes only Quoton's local Keychain item and cached quota. It does not sign Safari out or change Magpie.",
+                "只会删除 Quoton 本地的钥匙串条目和额度缓存，不会退出 Safari，也不会修改 Magpie。"
+            )
+            alert.addButton(withTitle: L("Disconnect", "断开"))
+            alert.addButton(withTitle: L("Cancel", "取消"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            self.qwenWebCookieProvider.removeCookie()
+            self.qwenWebPlanSnapshot = nil
+            self.qwenWebPlanStale = true
+            self.qwenWebMessage = nil
+            self.refreshQwenPlan(force: true)
+            self.refreshMagpie(force: true)
+            self.syncPanel()
+        }
+    }
+
+    @objc private func refreshQwenForced() {
+        refreshQwenPlan(force: true)
+        refreshMagpie(force: true)
+        refreshMagpieActivity(force: true)
+    }
+
+    @objc private func openQwenUsage() {
+        NSWorkspace.shared.open(URL(
+            string: "https://platform.qianwenai.com/home/analytics/token-plan/individual"
+        )!)
+    }
+
     /// Locks the currency before presenting so a refresh cannot change which key is written.
     private func parseAmount(_ value: String) -> Decimal? {
         guard value.range(of: #"^[0-9]+(?:\.[0-9]{1,8})?$"#, options: .regularExpression) != nil,
@@ -1220,17 +1650,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         return img
     }
 
+    /// 提醒角标由 updateMenuBarTitle 统一绘制：状态栏文字与提醒标共用一个 title，
+    /// 两处分别写会互相覆盖。
     private func updateStatusAttention(_ attention: Bool) {
-        guard let button = statusItem.button else { return }
-        if attention {
-            button.attributedTitle = NSAttributedString(
-                string: " !",
-                attributes: [.foregroundColor: NSColor.systemRed,
-                             .font: NSFont.boldSystemFont(ofSize: 14)])
-            button.imagePosition = .imageLeft
-        } else {
-            button.title = ""
-        }
+        updateMenuBarTitle()
     }
 
     // MARK: Login item (SMAppService, macOS 13+)
@@ -1361,20 +1784,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             snapshot.codexMessage = snapshot.codexMessage.map { $0 + " · " + message } ?? message
         }
 
-        if let balance = deepSeekSnapshot.balance {
-            // 余额只显示两位小数：账户返回 7.30076432，面板上应是 ¥7.30。
-            snapshot.balanceText = Self.currencySymbol(deepSeekSnapshot.currency) + Self.money(balance)
-        }
-        if case .known(_, let percent) = deepSeekView.round() {
-            snapshot.balancePercent = percent
-        }
-        // 累计已花 = 平台账单 totalHeld − 当前余额；缺任一真实字段就不猜，显示 “—”。
-        snapshot.deepSeekSpentText = Self.spentText(balance: deepSeekSnapshot.balance,
-                                                    totalHeld: deepSeekSnapshot.accountTotalHeld,
-                                                    currency: deepSeekSnapshot.currency)
-        snapshot.deepSeekTotalHeldText = deepSeekSnapshot.accountTotalHeld.map {
-            Self.currencySymbol(deepSeekSnapshot.currency) + Self.money($0)
-        }
+        let deepSeekQuota = magpieSnapshot.quota("deepseek")
+        snapshot.balanceText = deepSeekQuota?.balance
+        // Magpie 余额接口未提供累计充值或累计已花，不混入旧来源推算。
         // 折线图主源 = Magpie 合并 series（与今日大数字同口径）；Magpie 无近 7 天
         // 数据才回退 DSH 的 deepseek 口径，两边不叠加。
         if !magpieActivity.recentDayTokens.isEmpty {
@@ -1384,18 +1796,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             snapshot.recentDayLabels = deepSeekSnapshot.recentDayLabels
             snapshot.recentDayTokens = deepSeekSnapshot.recentDayTokens
         }
-        snapshot.deepSeekTodayTokens = deepSeekSnapshot.todayTokens
-        snapshot.deepSeekMonthTokens = deepSeekSnapshot.monthTokens
-        snapshot.deepSeekCacheHitPercent = deepSeekSnapshot.todayCacheHitPercent
-        snapshot.deepSeekStale = deepSeekSnapshot.stale
+        snapshot.deepSeekTodayTokens = magpieActivity.deepSeekToday?.tokens
+        snapshot.deepSeekStale = magpieSnapshot.stale || magpieActivity.stale || deepSeekQuota?.error != nil
         // 今日按模型拆分：Codex 侧取 openai/*，DeepSeek 侧取 deepseek-*，各自最多三行。
         snapshot.codexModelRows = Self.modelRows(deepSeekSnapshot.todayByModel, prefixes: ["openai/"])
-        snapshot.deepSeekModelRows = Self.modelRows(deepSeekSnapshot.todayByModel,
-                                                    prefixes: ["deepseek-account/", "deepseek-official/"])
-        // 千帆走 baidu-pzt 前缀；qwen/ 的本地读数改由 Magpie 展示，面板不再画「今日本地」行。
-        snapshot.qianfanModelRows = Self.modelRows(deepSeekSnapshot.todayByModel,
-                                                    prefixes: ["baidu-pzt/"])
-        snapshot.qianfanTodayTokens = deepSeekSnapshot.todayProviderTokens["baidu-pzt"]
+        snapshot.deepSeekModelRows = (magpieActivity.deepSeekToday?.models ?? []).map {
+            UsageModelRow(name: $0.name, tokens: $0.tokens)
+        }
+        // 千帆面板优先读与 Touch Bar 相同的 Magpie 月套餐与今日用量，避免两处读数不同。
+        if let qianfan = magpieSnapshot.quota("qianfan"),
+           let month = qianfan.window(named: "Month"), let remaining = month.remaining {
+            snapshot.qianfanQuotaRows = [UsageQuotaRow(
+                label: L("Month", "月套餐"), remainingPercent: Int(remaining.rounded()),
+                resetText: "", resetAt: month.resetsAt)]
+            snapshot.qianfanQuotaStale = magpieSnapshot.stale
+        }
+        snapshot.magpieQianfanToday = magpieActivity.qianfanToday
         // 面板「AI 用量」大数字与 Touch Bar 同源：Magpie 合并口径优先，DSH 只作兜底，不叠加。
         snapshot.todayAllTokens = magpieActivity.todayTotal ?? deepSeekSnapshot.todayAllTokens
         snapshot.weekAllTokens = magpieActivity.weekTotal
@@ -1403,7 +1819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         snapshot.magpieQwenToday = magpieActivity.qwenToday
         snapshot.magpieKimiToday = magpieActivity.kimiToday
         snapshot.kimiQuotaRows = Self.kimiQuotaRows(magpieSnapshot)
-        snapshot.kimiQuotaStale = magpieSnapshot.stale
+        snapshot.kimiQuotaStale = Self.kimiQuotaStale(magpieSnapshot)
         snapshot.magpieHeatDays = magpieActivity.heatDays
         snapshot.magpieFxRate = magpieActivity.fxRate
         snapshot.magpieTodaySessions = magpieActivity.todaySessions
@@ -1419,14 +1835,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
                                 tokens: session.tokens, models: session.models, lastAt: session.lastAt)
             }
         }
-        snapshot.deepSeekMessage = deepSeekSnapshot.message
+        snapshot.deepSeekMessage = deepSeekQuota?.error ?? (deepSeekQuota == nil ? magpieSnapshot.error : nil)
         snapshot.followSession = followSession
         snapshot.sessionStatus = followSession ? sessionStatus : .off
         snapshot.sessionChoices = sessionChoices
         snapshot.sessionSelection = sessionSelection
-        snapshot.qwenPlan = magpieQwenPlan
-        snapshot.qwenPlanStale = magpieSnapshot.stale || (snapshot.qwenPlan?.isStale() ?? false)
-        // Magpie 管理行 + Codex 重置券/credits。
+        let qwenChoice = QwenQuotaResolver.choosePlan(
+            magpie: magpieSnapshot.quota("qwen"),
+            magpieStale: magpieSnapshot.stale,
+            cookie: qwenWebPlanSnapshot,
+            cookieStale: qwenWebPlanStale
+        )
+        snapshot.qwenPlan = qwenChoice?.plan
+        snapshot.qwenPlanStale = qwenChoice?.stale ?? (qwenWebPlanStale && magpieSnapshot.stale)
+        snapshot.qwenCookieConfigured = refreshDisabled
+            ? false
+            : qwenWebCookieProvider.configured
+        snapshot.qwenCookieMessage = qwenWebMessage
+        // Magpie 管理行 + Codex 重置券/credits + 千问口径差异提示。
         snapshot.magpieRunning = magpieSnapshot.isRunning
         snapshot.magpieError = magpieSnapshot.error
         snapshot.magpieAccountCount = magpieSnapshot.accounts.count
@@ -1439,8 +1865,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             snapshot.codexResetsCount = codex.resetsCount
             snapshot.codexCreditsText = codex.balance
         }
+        snapshot.qwenCrossCheckNote = qwenCrossCheckNote
         snapshot.updatedAt = Date()
         panelModel.snapshot = snapshot
+        panelModel.qwenCookieConfigured = snapshot.qwenCookieConfigured
+        panelModel.qwenCookieMessage = snapshot.qwenCookieMessage
+        // 面板的 Touch Bar 预览与 Touch Bar 本身读同一份装配结果，永远一致。
+        panelModel.displayFeed = currentFeed
+        panelModel.magpieConfigured = DisplayConfig.shared.magpieConfiguredIDs(magpieSnapshot)
         panelController.update(snapshot)
     }
 
@@ -1457,7 +1889,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     /// Kimi 官方额度已经由 Magpie quotas 正规读取；面板直接显示剩余，不从消耗反推。
     private static func kimiQuotaRows(_ snapshot: MagpieProvider.Snapshot) -> [UsageQuotaRow] {
-        guard snapshot.isRunning, let kimi = snapshot.quota("kimi"), kimi.isUsable else { return [] }
+        guard let kimi = snapshot.quota("kimi"), kimi.hasQuotaWindows else { return [] }
         return [("5h", "5 hours", TimeInterval(5 * 3600)),
                 ("7d", "7 days", TimeInterval(7 * 86400))].compactMap { item in
             guard let window = kimi.window(named: item.1), window.display == nil,
@@ -1468,6 +1900,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
                                  resetAt: window.resetsAt,
                                  windowSeconds: item.2)
         }
+    }
+
+    /// Magpie keeps the last good windows beside a temporary read error.
+    /// Show those windows as stale instead of dropping the Kimi card.
+    private static func kimiQuotaStale(_ snapshot: MagpieProvider.Snapshot) -> Bool {
+        guard let kimi = snapshot.quota("kimi") else { return snapshot.stale }
+        return snapshot.stale || kimi.error != nil
     }
 
     private func quotaRow(label: String, window: QuotaWindow, clockStyle: Bool,
@@ -1550,13 +1989,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     @objc func refresh() {
+        guard !refreshDisabled else { return }
         deepSeekView.refreshPricingStatus()
         DeepSeekHolidayStore.shared.refreshIfNeeded()
         doRefresh(force: false)
     }
 
+    /// Interaction-only preview launches use the last in-memory presentation
+    /// without asking macOS Keychain for credentials on every refresh.
+    private var refreshDisabled: Bool {
+        ProcessInfo.processInfo.environment["QS_DISABLE_REFRESH"] == "1"
+    }
+
     private func doRefresh(force: Bool) {
         refreshDeepSeek(force: force)
+        refreshQwenPlan(force: force)
         refreshMagpieActivity(force: force)
         // Magpie 作 Codex 额度的管理视图优先源；它失败/未运行时走现 app-server 链。
         // 60s 缓存命中时 magpieService 直接给出上次好值，不重复触网。
@@ -1599,6 +2046,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     private func syncStatusAttention() {
         let attention = codexView.service?.attention == true
         updateStatusAttention(attention)
+        // 栏位持有一份展示副本：立刻同步确认状态，不等下一个 20s 刷新。
+        currentFeed.codex = Self.codexLane(codexView.service)
+        applyFeed()
     }
 
     @objc private func openCodex() { NSWorkspace.shared.open(URL(string: codexView.fallbackURL)!) }
@@ -1617,15 +2067,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let item = NSCustomTouchBarItem(identifier: identifier)
         switch identifier {
         case .codexQuota:
-            // 一个 item 里放两个模块：系统只会在 item 之间加那 8pt，内部由我们自己摆 3pt。
-            item.view = pairView
-            if let constraint = pairWidthConstraint {
-                constraint.constant = pairView.currentWidth
+            // 全部供应商共用一个 item，栏位边界和点击区域都由内部视图控制；
+            // 宽度跟随配置里的栏位数量，三家时与线上完全一致。
+            rebuildTouchBarStrip()
+            guard let stripView else { return nil }
+            item.view = stripView
+            let width = stripView.preferredWidth
+            if let constraint = stripWidthConstraint {
+                constraint.constant = width
                 constraint.isActive = true
             } else {
-                let constraint = pairView.widthAnchor.constraint(equalToConstant: pairView.currentWidth)
+                let constraint = stripView.widthAnchor.constraint(equalToConstant: width)
                 constraint.isActive = true
-                pairWidthConstraint = constraint
+                stripWidthConstraint = constraint
             }
         case .deepSeekQuota:
             // 合并后不再需要第二个 item；保留这个 identifier 只为兜底。

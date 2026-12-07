@@ -141,15 +141,29 @@ def main() -> int:
           "no layer is forced on the views")
     check("bar.defaultItemIdentifiers = [.codexQuota]" in codex,
           "one merged default item (Codex + DeepSeek share it)")
-    pair = (ROOT / "Sources" / "TouchBarPairView.swift").read_text()
-    check("static let gap: CGFloat = 3" in pair, "3pt seam inside the merged item")
-    check("static let baseWidth: CGFloat = QuotaView.viewWidth + gap + MagpieLiveTouchBarView.viewWidth" in pair
-          and "static let fullWidth: CGFloat = baseWidth + gap + DeepSeekPercentView.viewWidth" in pair,
-          "merged item width is derived, not hard-coded")
-    check("addGestureRecognizer" not in pair, "container adds no gesture of its own")
+    trio = (ROOT / "Sources" / "TouchBarTrioView.swift").read_text()
+    check("static let viewWidth: CGFloat = 600" in trio,
+          "three-provider item uses the compact Touch Bar width")
+    check("let cellWidth = width / 3" in trio,
+          "the trio divides the item into three equal lanes")
+    check("setAccessibilityElement(false)" in trio,
+          "the trio container is not a competing accessibility control")
+    check("setAccessibilityRole(.button)" in trio,
+          "each provider is exposed as a button")
+    check("NSClickGestureRecognizer" in trio,
+          "each provider cell owns its hit target")
     check("FixedSpace" not in codex, "no fixed space item")
     check("FlexibleSpace" not in codex and "flexibleSpace" not in codex, "no flexible space item")
-    check(codex.count("pairView.widthAnchor.constraint") == 1, "one width constraint for the merged item")
+    check(codex.count("stripView.widthAnchor.constraint") == 1,
+          "one width constraint for the provider-strip item")
+    # 栏位清单只能来自 DisplayConfig：Touch Bar 不再硬编码某几家供应商。
+    check('DisplayConfig.shared.visibleProviders(.touchBar)' in codex,
+          "Touch Bar lanes come from the display config")
+    strip = (ROOT / "Sources" / "TouchBarStripView.swift").read_text()
+    check("static let maxWidth: CGFloat = 600" in strip,
+          "the strip keeps the verified 600pt safety width for up to three lanes")
+    check("static let minLaneWidth: CGFloat = 104" in strip,
+          "lanes never compress below the readable minimum")
     check("codexView.widthAnchor" not in codex and "deepSeekView.widthAnchor" not in codex,
           "the child views are laid out by the container, not by item constraints")
     check("static let viewWidth: CGFloat = 300" in codex, "Codex item is 300pt wide")

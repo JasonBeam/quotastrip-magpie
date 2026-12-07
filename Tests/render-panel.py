@@ -110,8 +110,13 @@ func snapshotFor(_ state: String) -> UsageSnapshot {
     copy.deepSeekModelRows = [UsageModelRow(name: "deepseek-flash", tokens: 30_520_000),
                               UsageModelRow(name: "deepseek-v4-flash", tokens: 1_300_000)]
     copy.todayAllTokens = 101_310_020
-    copy.qianfanModelRows = [UsageModelRow(name: "qianfan-code-latest", tokens: 37_625_909)]
-    copy.qianfanTodayTokens = 37_625_909
+    copy.qianfanQuotaRows = [UsageQuotaRow(
+        label: "月套餐", remainingPercent: 71, resetText: "12-16 重置",
+        resetAt: now.addingTimeInterval(1_987_200))]
+    copy.magpieQianfanToday = MagpieDecode.QwenUsage(
+        calls: 128, tokens: 37_625_909, cost: 0.84,
+        models: [MagpieDecode.QwenModelUsage(
+            name: "deepseek-v4.1-flash-1017", calls: 128, tokens: 37_625_909, cost: 0.84)])
     copy.usageSessions = [
         UsageSessionRow(id: "8428a5de-53b1-4ef7-9d34-92641a4174ab",
                         title: "按你给的那张 Glance 图重做了面板 这次是逐项照它的度量实现…",
@@ -167,6 +172,37 @@ model.icon = { name in
     return NSImage(contentsOfFile: folder + "/" + name + ".png")
 }
 
+// Touch Bar 预览夹具：与 Touch Bar 栏位同一份 StripFeed 形状（固定读数，非真实数据）。
+var previewFeed = StripFeed()
+previewFeed.codex = CodexLaneData(
+    fiveHour: 64, week: 29,
+    fiveHourReset: now.addingTimeInterval(4_960),
+    weekReset: now.addingTimeInterval(266_400))
+previewFeed.kimi = MagpieQuota(
+    provider: "kimi", name: "Kimi Code", kind: "plan", plan: "", user: "",
+    windows: [
+        MagpieWindow(name: "5 hours", used: 0, remaining: 100,
+                     resetsAt: now.addingTimeInterval(16_800), display: nil, lane: nil),
+        MagpieWindow(name: "7 days", used: 12, remaining: 88,
+                     resetsAt: now.addingTimeInterval(439_200), display: nil, lane: nil),
+    ], balance: nil, readAt: now, resetsCount: 0, error: nil, lastServedAt: nil)
+var magpiePreview = MagpieLiveTouchBarView.Data()
+magpiePreview.remainingPercent = 70.6
+magpiePreview.todayTokens = 610_000_000
+previewFeed.magpie = magpiePreview
+previewFeed.qwen = QwenRemainingChoice(percent: 82.5, stale: false, source: .magpie)
+previewFeed.qwenTodayTokens = 37_625_909
+previewFeed.qianfan = MagpieQuota(
+    provider: "qianfan", name: "QianFan", kind: "plan", plan: "Token Plan", user: "",
+    windows: [MagpieWindow(name: "Month", used: 29.4, remaining: 70.6,
+                           resetsAt: now.addingTimeInterval(1_987_200), display: nil, lane: nil)],
+    balance: nil, readAt: now, resetsCount: 0, error: nil, lastServedAt: nil)
+previewFeed.qianfanTodayTokens = 12_345_678
+previewFeed.deepSeekBalance = "¥10.74"
+previewFeed.deepSeekTodayTokens = 4_567_890
+model.displayFeed = previewFeed
+model.magpieConfigured = ["codex", "kimi", "qwen", "qianfan", "deepseek"]
+
 func render(_ appearance: NSAppearance.Name, _ file: String, folder: URL) {
     let root = UsagePanelView(model: model)
     let hosting = NSHostingView(rootView: root)
@@ -209,7 +245,43 @@ func render(_ appearance: NSAppearance.Name, _ file: String, folder: URL) {
     guard let png = rep.representation(using: .png, properties: [:]) else { exit(3) }
     try! png.write(to: folder.appendingPathComponent(file))
     print(file, rep.pixelsWide, "x", rep.pixelsHigh, "fitting", size)
+    // 回归：内容右缘与面板描边之间的留白带不允许出现文字墨迹。
+    // 2026-12-03 的裁切事故就是某子视图把列宽撑到 452（>444 内宽），
+    // 右对齐数值整体右移 8pt 后被窗口裁掉。像素扫描比 frame 断言更贴近肉眼。
+    scanRightMargin(rep: rep, dark: appearance == .darkAqua, file: file)
     window.orderOut(nil)
+}
+
+var marginFailures = 0
+/// 扫描 2x 渲染图：harness 的 hosting 宽 560，SwiftUI 把 480 面板居中，
+/// 内容右缘（逻辑 462）落在 px≈1004，面板描边在 px≈1040。
+/// 像素 x∈[1006,1036) 这条缝正常必须是空白；列宽被撑宽（452 事故，
+/// 右对齐数值整体 +8pt）时文字会伸进这条缝。
+func scanRightMargin(rep: NSBitmapImageRep, dark: Bool, file: String) {
+    guard let data = rep.bitmapData else { return }
+    let bpp = rep.bitsPerPixel / 8
+    let bpr = rep.bytesPerRow
+    let hasAlpha = rep.hasAlpha
+    let x0 = 1006, x1 = 1036
+    var hits = 0
+    var firstY = -1
+    for y in 0..<rep.pixelsHigh {
+        for x in x0..<x1 {
+            let i = y * bpr + x * bpp
+            let r = Double(data[i]), g = Double(data[i + 1]), b = Double(data[i + 2])
+            let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+            let alpha = hasAlpha ? Double(data[i + 3]) / 255.0 : 1.0
+            let ink = dark ? (lum > 0.62 && alpha > 0.5) : (lum < 0.35 && alpha > 0.5)
+            if ink {
+                hits += 1
+                if firstY < 0 { firstY = y }
+            }
+        }
+    }
+    if hits > 4 {
+        marginFailures += 1
+        print("FAIL: right-margin ink in", file, "hits:", hits, "firstY:", firstY)
+    }
 }
 
 let folder = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -222,7 +294,11 @@ for appearance in [NSAppearance.Name.darkAqua, .aqua] {
     model.snapshot = snapshotFor("live")
     render(appearance, "panel-" + suffix + ".png", folder: folder)
 }
-print("PASS: panel renders (7 session states x 2 appearances)")
+if marginFailures > 0 {
+    print("FAIL: right-margin ink in \(marginFailures) renders")
+    exit(4)
+}
+print("PASS: panel renders (7 session states x 2 appearances, right margin clean)")
 '''
 
 
@@ -231,7 +307,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="quotastrip-panel-") as folder:
         work = pathlib.Path(folder)
         (work / "UsagePanel.swift").write_text(panel, encoding="utf-8")
-        for extra in ("DSHSessionProvider.swift", "DSHBalanceProvider.swift", "QwenPlanModels.swift"):
+        # 面板现在内嵌 Magpie 热力图与 Touch Bar 预览，编译清单要带齐依赖。
+        for extra in ("DSHSessionProvider.swift", "DSHBalanceProvider.swift",
+                      "QwenPlanModels.swift", "MagpieProvider.swift",
+                      "DisplayConfig.swift", "TouchBarTrioView.swift",
+                      "TouchBarStripView.swift", "QwenTouchBarView.swift"):
             (work / extra).write_text((SOURCES / extra).read_text(encoding="utf-8"), encoding="utf-8")
         (work / "main.swift").write_text(MAIN, encoding="utf-8")
         binary = work / "panel"
@@ -239,6 +319,9 @@ def main() -> int:
             [*SWIFTC_CMD, "-swift-version", "5", "-target", "arm64-apple-macosx11.0",
              str(work / "UsagePanel.swift"), str(work / "DSHSessionProvider.swift"),
              str(work / "DSHBalanceProvider.swift"), str(work / "QwenPlanModels.swift"),
+             str(work / "MagpieProvider.swift"), str(work / "DisplayConfig.swift"),
+             str(work / "TouchBarTrioView.swift"), str(work / "TouchBarStripView.swift"),
+             str(work / "QwenTouchBarView.swift"),
              str(work / "main.swift"), "-o", str(binary),
              "-framework", "AppKit", "-framework", "SwiftUI"],
             capture_output=True, text=True, timeout=300)

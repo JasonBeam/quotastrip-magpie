@@ -94,6 +94,62 @@ let unmeasuredTip = UsagePanelView.HeatmapCard<EmptyView>.tooltipPlacement(
 expect(unmeasuredTip.x == 185 && unmeasuredTip.y == 46,
        "unreported card width falls back to the fixed heatmap content width")
 
+// ---- 显示配置：三区域独立、排序、指标、持久化 ----
+let suite = UserDefaults(suiteName: "quotastrip-panel-tests-display")!
+suite.removePersistentDomain(forName: "quotastrip-panel-tests-display")
+let display = DisplayConfig(defaults: suite)
+expect(display.visibleProviders(.touchBar) == ["codex", "kimi", "magpie"],
+       "Touch Bar 默认仍是线上三家")
+expect(display.visibleProviders(.menuBar).isEmpty, "菜单栏默认不加文字")
+expect(display.visibleProviders(.panel).count == ProviderCatalog.all.count,
+       "面板默认显示全部供应商")
+display.setEnabled("qianfan", .touchBar, true)
+expect(display.visibleProviders(.touchBar) == ["codex", "kimi", "magpie", "qianfan"],
+       "新开的供应商按目录顺序插入，不破坏原有排序")
+expect(display.visibleProviders(.menuBar).isEmpty, "Touch Bar 的开关不影响菜单栏")
+display.move("qianfan", .touchBar, to: 1)
+expect(display.visibleProviders(.touchBar) == ["codex", "qianfan", "kimi", "magpie"],
+       "拖拽排序生效")
+display.setMetrics("kimi", .menuBar, [.todayTokens])
+expect(display.metrics("kimi", .menuBar) == [.todayTokens],
+       "指标选择按区域独立保存")
+expect(display.metrics("kimi", .touchBar) == [.windowRemaining, .resetCountdown],
+       "Touch Bar 的指标不被菜单栏写入污染")
+display.setMetrics("codex", .menuBar, [.todayTokens])
+expect(display.metrics("codex", .menuBar) == [.windowRemaining, .resetCountdown],
+       "不支持的指标被过滤并保留有效默认项")
+let reloaded = DisplayConfig(defaults: suite)
+expect(reloaded.visibleProviders(.touchBar) == ["codex", "qianfan", "kimi", "magpie"],
+       "配置持久化后重读一致")
+expect(reloaded.metrics("kimi", .menuBar) == [.todayTokens],
+       "指标选择持久化后重读一致")
+display.setEnabled("qianfan", .touchBar, false)
+expect(display.visibleProviders(.touchBar) == ["codex", "kimi", "magpie"],
+       "隐藏后回到线上三家")
+display.setEnabled("qianfan", .touchBar, true)
+expect(display.visibleProviders(.touchBar) == ["codex", "qianfan", "kimi", "magpie"],
+       "恢复显示回到原位置而非末尾")
+let defaultDotCell = TouchBarProviderCell(provider: .codex, style: .dotMatrix)
+expect(defaultDotCell.showsWindowRemaining && defaultDotCell.showsResetCountdown,
+       "单栏点阵夹具默认仍绘制额度与重置")
+defaultDotCell.visibleMetrics = [.resetCountdown]
+expect(!defaultDotCell.showsWindowRemaining && defaultDotCell.showsResetCountdown,
+       "Touch Bar 只显示重置时不再画额度")
+expect(TouchBarProviderKind.deepseek.availableMetrics == [.balance, .todayTokens],
+       "余额供应商不展示无意义的套餐百分比按钮")
+expect(TouchBarProviderKind.kimi.availableMetrics == [.windowRemaining, .todayTokens, .resetCountdown],
+       "Kimi 提供真实额度、今日和重置指标，不展示余额")
+expect(TouchBarProviderKind.magpie.availableMetrics == [.todayTokens],
+       "Magpie 只显示全局今日 Token，不冒充 Qwen 套餐额度")
+
+// ---- 栏位宽度：三家与线上完全一致，更多家不超硬件上限 ----
+expect(TouchBarStripView.stripWidth(for: 3) == 600, "三家 = 线上 600pt")
+expect(TouchBarStripView.stripWidth(for: 1) == 200, "一家 = 200pt")
+expect(TouchBarStripView.stripWidth(for: 6) <= TouchBarStripView.hardMaxWidth,
+       "六家不超过硬件上限")
+expect(TouchBarStripView.stripWidth(for: 6) / 6 >= TouchBarStripView.minLaneWidth,
+       "六家每栏不低于最小可读宽度")
+
 exit(failures == 0 ? 0 : 1)
 '''
 
@@ -108,6 +164,9 @@ def swift_checks() -> bool:
              str(SOURCES / "UsagePanel.swift"), str(SOURCES / "DSHSessionProvider.swift"),
              str(SOURCES / "DSHBalanceProvider.swift"), str(SOURCES / "QwenPlanModels.swift"),
              str(SOURCES / "MagpieProvider.swift"),
+             # 面板的显示管理卡内嵌真实 Touch Bar 预览，视图层要一起编译。
+             str(SOURCES / "DisplayConfig.swift"), str(SOURCES / "TouchBarTrioView.swift"),
+             str(SOURCES / "TouchBarStripView.swift"), str(SOURCES / "QwenTouchBarView.swift"),
              str(work / "main.swift"),
              "-o", str(binary), "-framework", "AppKit", "-framework", "SwiftUI"],
             capture_output=True, text=True, timeout=300)
@@ -123,6 +182,7 @@ def swift_checks() -> bool:
 def source_checks() -> bool:
     panel = (SOURCES / "UsagePanel.swift").read_text(encoding="utf-8")
     main = (SOURCES / "main.swift").read_text(encoding="utf-8")
+    strip = (SOURCES / "TouchBarStripView.swift").read_text(encoding="utf-8")
     magpie = (SOURCES / "MagpieProvider.swift").read_text(encoding="utf-8")
     failures = []
 
@@ -142,12 +202,27 @@ def source_checks() -> bool:
           and "static let laneWidth: CGFloat = (width - 2 * pad - boardGap) / 2" in panel
           and "frame(width: PanelStyle.width" in panel,
           "panel is 480pt (one third narrower than the 720pt Glance board) with lane widths derived from it")
-    check("VisualEffectBackground" in panel and "PanelBackground" not in panel,
-          "panel sits on one frosted surface instead of an opaque fill")
+    check(".background(PixelPanelShape().fill" in panel
+          and ".clipShape(PixelPanelShape())" in panel,
+          "panel uses an opaque stepped pixel surface")
     check("cardFill" not in panel and "cardStroke" not in panel,
           "sections no longer paint their own card fills")
-    check("qianfanCard" not in panel and "sourceModelRows" in panel,
-          "Qianfan is folded into the DeepSeek card instead of a separate card")
+    check("private var qianfanCard" in panel and "magpieQianfanToday" in panel
+          and "sourceModelRows" not in panel and "mixedModels" not in panel,
+          "Qianfan has an independent Magpie-backed card, not mixed into DeepSeek")
+    check('case "kimi":' in panel and 'case "qwen":' in panel and 'case "magpie":' in panel,
+          "Kimi and Qwen cards do not depend on the Magpie visibility switch")
+    check("snapshot.magpieQianfanToday = magpieActivity.qianfanToday" in main,
+          "Qianfan panel and Touch Bar read the same Magpie activity")
+    check("if surface != .panel" in panel and "panelProviderCards" in panel,
+          "Panel configuration offers only effective visibility and sorting controls")
+    check("ForEach(DisplayConfig.shared.visibleProviders(.panel)" in panel,
+          "Panel visibility and ordering drive real provider cards")
+    check("skin.ink(.ai)" in panel and ".accessibilityAddTraits(on ? .isSelected" in panel,
+          "Metric selections expose an unmistakable accessible selected state")
+    check("private var themeChips" not in panel
+          and "enum TouchBarTheme" in strip and "static let current: TouchBarTrioStyle = .dotMatrix" in strip,
+          "production keeps only Dot Matrix and no theme switcher")
     check("panelSessionsExpanded" in panel and "toggleSessions" in panel
           and "\n            sessionsCard\n" not in panel,
           "sessions card kept in code but no longer rendered (user asked to hide it)")
@@ -205,10 +280,15 @@ def source_checks() -> bool:
           "Qwen Token Plan card exists and hides entirely without data")
     check("symbol: \"sparkles\"" in panel and "remainingPercent" in panel,
           "Qwen card uses the sparkles symbol and shows the remaining share")
-    check("magpieQwenPlan" in main and "refreshMagpie" in main,
-          "Qwen plan provider is wired into the refresh cycle")
-    check("snapshot.qwenPlan = magpieQwenPlan" in main,
-          "syncPanel fills the qwen plan snapshot field")
+    check("window.usedCredits" in panel and "已用约" in panel,
+          "Qwen card exposes approximate absolute used credits")
+    check("refreshQwenPlan" in main and "qwenWebCookieProvider" in main,
+          "official Qwen Cookie provider is wired into the refresh cycle")
+    check("snapshot.qwenPlan = qwenChoice?.plan" in main
+          and "QwenQuotaResolver.choosePlan" in main,
+          "syncPanel and Touch Bar share the Cookie-first quota choice")
+    check("onConfigureQwenCookie" in panel and "onConfigureQwenCookie" in main,
+          "the app exposes the official Cookie setup path")
     # 2026-11-26/27 面板扩展：折线 / 会话数换 Magpie 主源，新增千问消耗卡与今日热力图。
     check("magpieActivity.recentDayTokens" in main
           and "if !magpieActivity.recentDayTokens.isEmpty" in main,

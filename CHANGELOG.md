@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.4.5 - 2026-12-07
+
+### Changed
+
+- Rename the public product to Quoton while preserving the existing bundle ID,
+  executable name, preferences, cache and Keychain compatibility.
+- Replace the menu-bar panel with the configurable Quiet Horizon interface and
+  carry the dot-matrix Quoton identity through its visible surfaces.
+- Let menu bar, Touch Bar and panel configure providers, ordering and metrics
+  independently.
+
+### Added
+
+- Add read-only Qwen Token Plan access with an optional user-supplied console
+  Cookie stored in macOS Keychain, with Magpie and local fallbacks.
+- Count Magpie cache-write tokens and retain the last valid quota windows through
+  temporary provider failures.
+- Add provider detail, history, display settings and plain-text usage export.
+
+### Fixed
+
+- Serialize overlapping refreshes and keep unknown or stale values explicit.
+- Keep heatmap history during cache rebuilds and clamp hover tooltips at panel
+  edges.
+- Harden local usage-log timestamp parsing and avoid rescanning irrelevant
+  multi-megabyte records.
+
 ## 1.2.0 - 2026-11-27
 
 ### Added
@@ -47,3 +74,5 @@
   switching, and quota-window mapping.
 
 [1.2.0]: https://github.com/JasonBeam/quotastrip-magpie/compare/v1.1.1...v1.2.0
+
+[1.4.5]: https://github.com/JasonBeam/quotastrip-magpie/compare/v1.2.0...v1.4.5

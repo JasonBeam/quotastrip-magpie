@@ -359,6 +359,25 @@ check(result.0.recentDayTokens.isEmpty && result.0.recentDayLabels.isEmpty,
       "6c cross-file overflow drops the whole trend")
 checkEqual(result.0.todayOutputTokens, Int64(0), "6c today unaffected")
 
+// 6d. Window prefilters skip old payload decoding but preserve per-file record
+// precedence, so an old record still prevents fallback double counting.
+let windowRoot = base.appendingPathComponent("window-sessions", isDirectory: true)
+let windowFile = fixtureURL(windowRoot, "2026/11/13/rollout-window.jsonl")
+writeFixture(
+    recordLine("2026-11-01T02:00:00.000Z", responseID: "resp_old_record",
+               input: 900, cached: 0, output: 90, reasoning: 0) + "\n" +
+    tokenCountLine("2026-11-13T02:00:00.000Z", input: 10, cached: 0,
+                   output: 2, reasoning: 0, credits: nil) + "\n",
+    to: windowFile
+)
+let windowProvider = CodexUsageProvider(sessionsDirectory: windowRoot, calendar: calendar,
+                                        now: { fixedNow }, cacheLifetime: 60)
+result = refreshSnapshot(windowProvider)
+checkEqual(result.0.todayOutputTokens, Int64(0),
+           "6d old record still blocks fallback despite window prefilter")
+checkEqual(result.0.recentDayTokens, [0, 0, 0, 0, 0, 0, 0],
+           "6d old record contributes no recent token payload")
+
 // 12. Missing directory.
 let missingProvider = CodexUsageProvider(
     sessionsDirectory: base.appendingPathComponent("missing-sessions", isDirectory: true),

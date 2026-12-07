@@ -216,11 +216,10 @@ enum DSHSessionFormat {
     }
 
     static func modelLine(_ usage: DSHSessionUsage) -> String {
-        let family = usage.providerFamily.flatMap { $0.isEmpty ? nil : $0 }
-        let provider = (family ?? usage.providerId).flatMap { raw -> String? in
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            return trimmed.isEmpty || trimmed.lowercased() == "unknown" ? nil : trimmed
-        }
+        let provider = [usage.providerFamily, Optional(usage.providerId)]
+            .compactMap { $0 }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty && $0.lowercased() != "unknown" }
         // 供应商解析不出来时只留模型名，不把内部的 "unknown" 摊到界面上。
         return provider.map { $0 + " · " + usage.model } ?? usage.model
     }

@@ -9,13 +9,15 @@
 	<key>CFBundleIdentifier</key>
 	<string>app.quotastrip.QuotaStrip</string>
 	<key>CFBundleName</key>
-	<string>QuotaStrip</string>
+	<string>Quoton</string>
+	<key>CFBundleDisplayName</key>
+	<string>Quoton</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.0</string>
+	<string>1.4.5</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>21</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>11.0</string>
 	<key>LSUIElement</key>

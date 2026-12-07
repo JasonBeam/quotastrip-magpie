@@ -13,7 +13,7 @@ final class DeepSeekTouchBarView: NSView {
     private(set) var snapshot: DeepSeekSnapshot?
     private(set) var phase: DeepSeekPricePhase = DeepSeekPricingClock.phase()
 
-    /// 闲时沿用 QuotaStrip 自带的蓝色鲸鱼。
+    /// 闲时沿用 Quoton 自带的蓝色鲸鱼。
     private let offPeakLogo: NSImage? = Bundle.main.path(forResource: "deepseek-logo", ofType: "png")
         .flatMap { NSImage(contentsOfFile: $0) }
     /// 高峰用 DSH Dock 图标；构建时已从 App 的 icon.png 提取为 52×52。

@@ -54,6 +54,24 @@ if let usage = result.usage {
     expect(DSHSessionFormat.modelLine(usage) == "deepseek · deepseek-flash", "model line uses provider family")
     expect(DSHSessionFormat.title(usage) == "融合 Glance 面板", "title comes from the session")
 expect(DSHSessionFormat.shortId("session-8428a5de-53b1-4ef7") == "8428a5de", "short id drops the session- prefix")
+let unknownFamily = DSHSessionUsage(
+    sessionId: "s-unknown-family", title: nil,
+    providerId: "deepseek-account", providerFamily: " unknown ",
+    model: "deepseek-flash", inputTokens: 1, outputTokens: 1,
+    cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2,
+    estimatedCost: nil, currency: nil, pricingSource: nil, lastAt: nil, models: []
+)
+expect(DSHSessionFormat.modelLine(unknownFamily) == "deepseek-account · deepseek-flash",
+       "unknown family falls back to the readable provider id")
+let unknownProvider = DSHSessionUsage(
+    sessionId: "s-unknown-provider", title: nil,
+    providerId: "unknown", providerFamily: nil,
+    model: "deepseek-flash", inputTokens: 1, outputTokens: 1,
+    cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2,
+    estimatedCost: nil, currency: nil, pricingSource: nil, lastAt: nil, models: []
+)
+expect(DSHSessionFormat.modelLine(unknownProvider) == "deepseek-flash",
+       "fully unknown provider never leaks into the model line")
 expect(DSHSessionFormat.title(DSHSessionUsage(sessionId: "session-8428a5de-53b1-4ef7", title: nil,
     providerId: "deepseek-account", providerFamily: "deepseek", model: "deepseek-flash",
     inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2,

@@ -437,7 +437,17 @@ final class CodexUsageProvider {
 /// timestamps, so the hot path avoids it.
 private enum CodexISO8601 {
     static func parse(_ string: String) -> Date? {
+        let contiguous: Date?? = string.utf8.withContiguousStorageIfAvailable {
+            parse(bytes: $0)
+        }
+        if case .some(let result) = contiguous {
+            return result
+        }
         let bytes = Array(string.utf8)
+        return bytes.withUnsafeBufferPointer { parse(bytes: $0) }
+    }
+
+    private static func parse(bytes: UnsafeBufferPointer<UInt8>) -> Date? {
         guard bytes.count >= 20,
               bytes[4] == 45, bytes[7] == 45, bytes[10] == 84,
               bytes[13] == 58, bytes[16] == 58 else { return nil }
@@ -462,8 +472,13 @@ private enum CodexISO8601 {
               hour < 24, minute < 60, second <= 60 else { return nil }
 
         let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-        let monthLengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        guard day <= monthLengths[month - 1] else { return nil }
+        let monthLength: Int
+        switch month {
+        case 2: monthLength = leap ? 29 : 28
+        case 4, 6, 9, 11: monthLength = 30
+        default: monthLength = 31
+        }
+        guard day <= monthLength else { return nil }
 
         var index = 19
         var fraction = 0.0
@@ -486,6 +501,16 @@ private enum CodexISO8601 {
         return Date(timeIntervalSince1970: Double(seconds) + fraction)
     }
 
+    static func parse(_ bytes: UnsafeRawBufferPointer,
+                      at offset: Int,
+                      length: Int) -> Date? {
+        guard let base = bytes.baseAddress,
+              offset >= 0, length > 0,
+              offset + length <= bytes.count else { return nil }
+        let value = base.assumingMemoryBound(to: UInt8.self).advanced(by: offset)
+        return parse(bytes: UnsafeBufferPointer(start: value, count: length))
+    }
+
     /// Days since 1970-01-01 (Howard Hinnant's civil-date algorithm).
     private static func daysFromCivil(year: Int, month: Int, day: Int) -> Int64 {
         var adjustedYear = year
@@ -503,7 +528,13 @@ private enum CodexISO8601 {
 
 private let codexUsageMaxLineBytes = 1 << 20      // 1 MiB
 private let codexUsageMaxFiles = 2000
-private let codexUsageReadChunk = 4 << 20          // 4 MiB
+private let codexUsageReadChunk = 16 << 20         // 16 MiB
+/// Token envelopes declare their type near the JSON head. Keep a wide safety
+/// margin for wrappers, but never rescan an irrelevant multi-megabyte payload.
+private let codexUsageMarkerProbeBytes = 256
+/// Timestamp fields are serialized before the type field in both supported
+/// envelopes. This is a probe window, not a fixed schema offset.
+private let codexUsageTimestampProbeBytes = 512
 /// 面板趋势条固定 7 天（含今天）：0 = 6 天前，6 = 今天。
 private let codexRecentDayCount = 7
 
@@ -560,8 +591,10 @@ private struct CodexUsageDay {
 /// token record, token count or credits record. The trailing partial line is left
 /// uncommitted so the next refresh can read it again.
 private final class CodexUsageFileScanner {
-    private static let recordMarker = Data("\"token_usage_record\"".utf8)
-    private static let tokenCountMarker = Data("\"token_count\"".utf8)
+    /// Both accepted envelopes (`token_usage_record` and `token_count`) share
+    /// this prefix. Match it once in the hot path; JSON decoding rejects any
+    /// unrelated field that happens to contain the same bytes.
+    private static let relevantMarker = Data("\"token_".utf8)
 
     private let parser: CodexUsageLineParser
     private var storedResult: CodexUsageFileResult
@@ -590,10 +623,43 @@ private final class CodexUsageFileScanner {
                     return
                 }
                 let length = UnsafeRawPointer(newline) - pointer
-                appendSegment(pointer, length)
-                finishLine()
+                if line.isEmpty && !skipping {
+                    consumeCompleteLine(pointer, length)
+                } else {
+                    appendSegment(pointer, length)
+                    finishLine()
+                }
                 cursor += length + 1
             }
+        }
+    }
+
+    /// Most rollout lines are irrelevant prompt/response events. For a complete
+    /// line inside one read chunk, search the raw bytes first and avoid copying
+    /// the line into `Data` unless it can contain a token record.
+    private func consumeCompleteLine(_ pointer: UnsafeRawPointer, _ count: Int) {
+        if count > 0, count <= codexUsageMaxLineBytes,
+           containsRelevantMarker(pointer, count) {
+            parser.consume(Data(bytes: pointer, count: count), into: &storedResult)
+        }
+        lineLength = 0
+        skipping = false
+    }
+
+    private func containsRelevantMarker(_ pointer: UnsafeRawPointer, _ count: Int) -> Bool {
+        let searchCount = count <= codexUsageMarkerProbeBytes
+            ? count : codexUsageMarkerProbeBytes
+        return Self.relevantMarker.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress, bytes.count > 0,
+                  searchCount >= bytes.count else { return false }
+            return memmem(pointer, searchCount, base, bytes.count) != nil
+        }
+    }
+
+    private func containsRelevantMarker(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            return containsRelevantMarker(base, raw.count)
         }
     }
 
@@ -610,10 +676,8 @@ private final class CodexUsageFileScanner {
     }
 
     private func finishLine() {
-        if !skipping, !line.isEmpty,
-           line.range(of: Self.recordMarker) != nil || line.range(of: Self.tokenCountMarker) != nil,
-           let text = String(data: line, encoding: .utf8) {
-            parser.consume(text, into: &storedResult)
+        if !skipping, !line.isEmpty, containsRelevantMarker(line) {
+            parser.consume(line, into: &storedResult)
         }
         line = Data()
         lineLength = 0
@@ -624,6 +688,9 @@ private final class CodexUsageFileScanner {
 // MARK: - Line parser
 
 private final class CodexUsageLineParser {
+    private static let timestampMarker = Data("\"timestamp\":\"".utf8)
+    private static let recordMarker = Data("\"token_usage_record\"".utf8)
+
     private struct Envelope: Decodable {
         let timestamp: String?
         let type: String
@@ -709,8 +776,18 @@ private final class CodexUsageLineParser {
 
     func consume(_ line: String, into result: inout CodexUsageFileResult) {
         guard !line.isEmpty else { return }
-        let data = Data(line.utf8)
+        consume(Data(line.utf8), into: &result)
+    }
+
+    func consume(_ data: Data, into result: inout CodexUsageFileResult) {
         guard data.count <= codexUsageMaxLineBytes else { return }
+        if let timestamp = timestamp(in: data),
+           timestamp < windowStarts[0] || timestamp >= dayEnd {
+            if containsRecordMarker(data) {
+                result.hasRecord = true
+            }
+            return
+        }
         guard let envelope = try? decoder.decode(Envelope.self, from: data) else { return }
 
         switch envelope.type {
@@ -794,6 +871,47 @@ private final class CodexUsageLineParser {
         if let fast = CodexISO8601.parse(string) { return fast }
         // Slow path for timestamps that are not the canonical Z form.
         return fractionalFormatter.date(from: string) ?? plainFormatter.date(from: string)
+    }
+
+    private func timestamp(in data: Data) -> Date? {
+        data.withUnsafeBytes { raw in
+            let searched = min(raw.count, codexUsageTimestampProbeBytes)
+            guard let base = raw.baseAddress, searched > 0 else { return nil }
+            return Self.timestampMarker.withUnsafeBytes { marker -> Date? in
+                guard let markerBase = marker.baseAddress, marker.count > 0,
+                      searched >= marker.count,
+                      let found = memmem(base, searched, markerBase, marker.count) else {
+                    return nil
+                }
+                let relative = UnsafeRawPointer(found) - base
+                let start = relative + marker.count
+                guard start < raw.count else { return nil }
+                let bytes = UnsafeBufferPointer(
+                    start: base.assumingMemoryBound(to: UInt8.self).advanced(by: start),
+                    count: raw.count - start
+                )
+                var length = 0
+                while length < bytes.count, length < 40, bytes[length] != 34 {
+                    length += 1
+                }
+                guard length > 0, length < bytes.count, bytes[length] == 34 else {
+                    return nil
+                }
+                return CodexISO8601.parse(raw, at: start, length: length)
+            }
+        }
+    }
+
+    private func containsRecordMarker(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            let searched = min(raw.count, codexUsageMarkerProbeBytes)
+            guard let base = raw.baseAddress, searched > 0 else { return false }
+            return Self.recordMarker.withUnsafeBytes { marker in
+                guard let markerBase = marker.baseAddress, marker.count > 0,
+                      searched >= marker.count else { return false }
+                return memmem(base, searched, markerBase, marker.count) != nil
+            }
+        }
     }
 
     /// 0 = 6 天前 ... 6 = 今天；窗口外返回 nil。

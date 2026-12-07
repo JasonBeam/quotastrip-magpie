@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Codex-only local quota reader for QuotaStrip.
+"""Codex-only local quota reader for Quoton.
 
 The reader scans local Codex session logs and returns remaining percentages only
 when a current `limit_id: codex` record contains both quota windows.

@@ -94,7 +94,7 @@ class PercentTouchBarView: NSView {
     }
 }
 
-/// 千问 Token Plan 模块：读取本机 Magpie 额度。
+/// 千问 Token Plan 模块：官网 Cookie 与 Magpie qwen 额度共用同一显示逻辑。
 final class QwenTouchBarView: PercentTouchBarView {
     init() {
         super.init(label: L("Qwen", "千问"),
@@ -125,7 +125,7 @@ final class MagpieLiveTouchBarView: NSView {
     static let viewHeight: CGFloat = 30
 
     struct Data {
-        /// TokenPlan 剩余百分比（Magpie qwen）；nil = 暂无数据。
+        /// TokenPlan 剩余百分比（官网 Cookie、Magpie qwen）；nil = 暂无数据。
         var remainingPercent: Double?
         /// 今日 token（DSH 用量口径，经 Magpie requests 交叉核对一致）。
         var todayTokens: Int64?
@@ -340,5 +340,107 @@ final class MagpieLiveTouchBarView: NSView {
         let attrs = attributes(color: color, size: size, weight: weight)
         let width = (value as NSString).size(withAttributes: attrs).width
         (value as NSString).draw(at: NSPoint(x: max(0, right - width), y: y), withAttributes: attrs)
+    }
+}
+
+/// 千问剩余额度的统一来源决策：新鲜官网 Cookie > 新鲜 Magpie > 旧缓存。
+struct QwenRemainingChoice: Equatable {
+    enum Source: String, Equatable {
+        case cookie
+        case magpie
+        case none
+    }
+
+    let percent: Double?
+    let stale: Bool
+    let source: Source
+}
+
+struct QwenPlanChoice: Equatable {
+    let plan: QwenPlan
+    let stale: Bool
+    let source: QwenRemainingChoice.Source
+}
+
+enum QwenQuotaResolver {
+    /// Magpie 的 Qwen 额度：优先 remaining；只有 used 时按 100-used 换算，口径不猜。
+    static func magpiePercent(from quota: MagpieQuota?) -> Double? {
+        guard let quota, quota.isUsable, let window = quota.windows.first else { return nil }
+        let raw: Double?
+        if let remaining = window.remaining {
+            raw = remaining
+        } else if let used = window.used {
+            raw = 100 - used
+        } else {
+            raw = nil
+        }
+        guard let raw, raw.isFinite else { return nil }
+        return min(100, max(0, raw))
+    }
+
+    /// 新鲜来源按官网 Cookie、Magpie 排序；全部都旧时才保留最可信的旧值。
+    static func choose(magpie: MagpieQuota?,
+                       magpieStale: Bool,
+                       cookie: QwenPlan? = nil, cookieStale: Bool = true) -> QwenRemainingChoice {
+        let cookiePercent = cookie?.monthlyWindow?.remainingPercent
+        let magpieValue = magpiePercent(from: magpie)
+        let options: [(Double?, Bool, QwenRemainingChoice.Source)] = [
+            (cookiePercent, cookieStale, .cookie),
+            (magpieValue, magpieStale, .magpie),
+        ]
+        if let fresh = options.first(where: { $0.0 != nil && !$0.1 }) {
+            return QwenRemainingChoice(percent: fresh.0, stale: false, source: fresh.2)
+        }
+        if let cached = options.first(where: { $0.0 != nil }) {
+            return QwenRemainingChoice(percent: cached.0, stale: true, source: cached.2)
+        }
+        return QwenRemainingChoice(percent: nil,
+                                   stale: cookieStale || magpieStale,
+                                   source: .none)
+    }
+
+    /// 面板与 Touch Bar 共用同一个选择结果，避免一侧用 Cookie、另一侧仍读 Magpie。
+    static func choosePlan(magpie: MagpieQuota?,
+                           magpieStale: Bool,
+                           cookie: QwenPlan? = nil,
+                           cookieStale: Bool = true) -> QwenPlanChoice? {
+        let magpiePlan = magpiePlan(from: magpie)
+        let options: [(QwenPlan?, Bool, QwenRemainingChoice.Source)] = [
+            (cookie, cookieStale, .cookie),
+            (magpiePlan, magpieStale, .magpie),
+        ]
+        if let fresh = options.first(where: { $0.0 != nil && !$0.1 }),
+           let plan = fresh.0 {
+            return QwenPlanChoice(plan: plan, stale: false, source: fresh.2)
+        }
+        if let cached = options.first(where: { $0.0 != nil }),
+           let plan = cached.0 {
+            return QwenPlanChoice(plan: plan, stale: true, source: cached.2)
+        }
+        return nil
+    }
+
+    /// 面板需要 QwenPlan 形状；Magpie 窗口可无损转成单窗口计划，保持与 Touch Bar 同源。
+    static func magpiePlan(from quota: MagpieQuota?) -> QwenPlan? {
+        guard let quota, quota.isUsable, let window = quota.windows.first,
+              let remaining = magpiePercent(from: quota) else { return nil }
+        let used = min(100, max(0, 100 - remaining))
+        let planWindow = QwenPlanWindow(
+            key: "monthly",
+            label: window.name.isEmpty ? "月度 Credits" : window.name,
+            limit: nil,
+            usedPercent: used,
+            resetAt: window.resetsAt,
+            unit: "Credits"
+        )
+        return QwenPlan(
+            plan: quota.plan.isEmpty ? "Token Plan" : quota.plan,
+            status: "",
+            source: "magpie",
+            note: "",
+            observedAt: quota.readAt,
+            maxAge: 300,
+            windows: [planWindow]
+        )
     }
 }

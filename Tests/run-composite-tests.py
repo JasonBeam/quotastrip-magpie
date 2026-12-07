@@ -106,6 +106,38 @@ expect(DeepSeekTouchBarView.Layout.amountRight == 234, "amount column sits at 23
 expect(DeepSeekTouchBarView.Layout.percentRight == 292, "percent sits on the right edge at 292")
 expect(DeepSeekTouchBarView.Layout.rightEdge == 292, "shared right edge untouched at 292")
 
+// 千问额度：新鲜官网 Cookie > 新鲜 Magpie；旧来源只在没有新值时兜底。
+let magpieQwen = MagpieQuota(
+    provider: "qwen", name: "Qwen", kind: "plan", plan: "Token Plan", user: "",
+    windows: [MagpieWindow(name: "Month", used: 54.6, remaining: 45.4,
+                           resetsAt: nil, display: nil, lane: nil)],
+    balance: nil, readAt: Date(), resetsCount: 0, error: nil, lastServedAt: nil)
+let preferredQwen = QwenQuotaResolver.choose(
+    magpie: magpieQwen, magpieStale: false)
+expect(preferredQwen.source == .magpie && abs((preferredQwen.percent ?? 0) - 45.4) < 0.001,
+       "Magpie qwen quota is primary")
+let cookiePlan = QwenPlan(
+    plan: "Standard", status: "VALID", source: "官网 Cookie", note: "",
+    observedAt: Date(), maxAge: 900, windows: [QwenPlanWindow(
+        key: "monthly", label: "月度 Credits", limit: 54_000,
+        usedPercent: 97.1, resetAt: nil, unit: "Credits")])
+let cookieQwen = QwenQuotaResolver.choose(
+    magpie: magpieQwen, magpieStale: false,
+    cookie: cookiePlan, cookieStale: false)
+expect(cookieQwen.source == .cookie && abs((cookieQwen.percent ?? 0) - 2.9) < 0.001,
+       "fresh official Cookie is the primary source")
+let staleCookieQwen = QwenQuotaResolver.choose(
+    magpie: nil, magpieStale: true,
+    cookie: cookiePlan, cookieStale: true)
+expect(staleCookieQwen.source == .cookie
+       && abs((staleCookieQwen.percent ?? 0) - 2.9) < 0.001
+       && staleCookieQwen.stale,
+       "stale Cookie remains the most trusted cached source")
+let convertedQwenPlan = QwenQuotaResolver.magpiePlan(from: magpieQwen)
+expect(convertedQwenPlan?.source == "magpie"
+       && abs((convertedQwenPlan?.monthlyWindow?.remainingPercent ?? 0) - 45.4) < 0.001,
+       "panel plan uses the same Magpie quota")
+
 // 渲染默认形态（Codex + Magpie）：开关测试结束后把 frame 收回 baseWidth。
 pair.frame = NSRect(x: 0, y: 0, width: TouchBarPairView.baseWidth, height: 30)
 pair.layoutSubtreeIfNeeded()
@@ -196,12 +228,16 @@ def main() -> int:
         (work / "QwenTouchBarView.swift").write_text(qwen, encoding="utf-8")
         (work / "main.swift").write_text(MAIN, encoding="utf-8")
         extras = [SOURCES / name for name in (
-            "TouchBarPairView.swift", "UsagePanel.swift", "CodexUsageProvider.swift",
+            "TouchBarPairView.swift", "TouchBarTrioView.swift",
+            # 面板的显示管理卡内嵌 Touch Bar 预览：配置层与栏位容器要一起编译。
+            "DisplayConfig.swift", "TouchBarStripView.swift",
+            "UsagePanel.swift", "CodexUsageProvider.swift",
             "DSHBalanceProvider.swift", "DeepSeekPricing.swift",
             "DeepSeekHolidays.swift", "DeepSeekHarness.swift", "DeepSeekBalanceProvider.swift",
             "DeepSeekBalanceView.swift", "CodexAppServerQuotaProvider.swift",
             "DSHSessionProvider.swift", "DSHSessionTitles.swift",
-            "QwenPlanModels.swift", "MagpieProvider.swift",
+            "QwenPlanModels.swift", "QwenWebCookieProvider.swift",
+            "MagpieProvider.swift",
             "DSHOpenSession.swift")]
         files = [work / "QuotaStripBody.swift", work / "DeepSeekTouchBarView.swift",
                  work / "QwenTouchBarView.swift"] + extras

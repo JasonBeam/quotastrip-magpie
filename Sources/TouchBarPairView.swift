@@ -26,7 +26,6 @@ final class TouchBarPairView: NSView {
         didSet {
             guard showsDeepSeek != oldValue else { return }
             needsLayout = true
-            layoutSubtreeIfNeeded()
         }
     }
     var currentWidth: CGFloat { showsDeepSeek ? Self.fullWidth : Self.baseWidth }
