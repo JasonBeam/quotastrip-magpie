@@ -1,5 +1,9 @@
 # Quoton · 触控栏 AI 用量仪表盘
 
+<p align="center">
+  <img src="docs/media/quoton-cover.jpg" alt="Quoton：Every token counts. 每一份用量，尽在掌握。" width="900">
+</p>
+
 把带 Touch Bar 的 MacBook Pro 变成 Codex、Kimi 与 Magpie 用量的实时仪表盘。触控栏常驻额度与 Token 数据，菜单栏面板下钻到供应商、模型、Credits、余额和完整热力图。
 
 📦 [下载安装](#安装下载) · 📖 [功能介绍](#功能介绍) · 🖥️ [界面预览](#界面预览) · 🔗 [数据来源](#数据来源) · ✨ [让 AI 帮你上手](#让-ai-帮你上手)
