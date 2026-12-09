@@ -39,6 +39,12 @@
 
 ![Quoton 触控栏模拟数据预览](docs/media/quoton-touchbar-synthetic.png)
 
+![Quoton 实拍机身与触控栏合成预览](docs/media/quoton-touchbar-real-composite.png)
+
+![Quoton 整机产品渲染预览](docs/media/quoton-device-mockup.png)
+
+实拍合成图使用 Wikimedia Commons 的 MacBook Pro 机身照片，按原图透视换入 Quoton 触控栏模拟 UI。[素材与许可说明](docs/media/ATTRIBUTION.md)
+
 维护者已在真实 Touch Bar Mac 上确认真机触控栏与菜单栏显示、页面切换和交互正常。自动系统截图没有捕获到有效触控栏画面，因此这里不把黑屏截图当作硬件验收证据，也不虚构硬件照片。
 
 ## 安装下载
